@@ -282,6 +282,20 @@ class _FakeHandle:
         self.langs.append(lang)
         self.encode_calls.append(text)
         return [10, 11, 12]
+
+    # The phonemizer a voice carries (loom.cpp ADR-145): none unless a test gives one, as a callable
+    # `phonemizer(text, lang) -> (ipa, dropped)`; `lexicon_calls` records what `set_lexicon` was handed.
+    phonemizer = None
+    lexicon_calls = None
+    def has_phonemizer(self): return self.phonemizer is not None
+    def phonemize(self, text, lang=""):
+        if self.phonemizer is None:
+            raise RuntimeError("this file carries no phonemizer")
+        return self.phonemizer(text, lang)
+    def set_lexicon(self, lang, entries):
+        if self.lexicon_calls is None:
+            raise RuntimeError("phonemizer: the script defines no 'set_lexicon'")
+        self.lexicon_calls.append((lang, list(entries)))
     def decode(self, ids): return "|".join(str(i) for i in ids)
     def kv_i32(self, key, fallback): return self._eos
     def device_name(self): return "CPU"
@@ -1571,6 +1585,102 @@ class TestText2Speech:
             loom.phonemizers._PROVIDERS.pop("ipa", None)
         assert handle.encode_calls[-1] == "ˈkwɪk"
 
+    # -- a voice that carries its phonemizer (loom.cpp ADR-145) -------------------------------------
+
+    @staticmethod
+    def _voice_with_phonemizer(dropped="", hparams=None):
+        handle = _FakeHandle([[0.0]] * 4, contract=dict(_TTS_PHONEME_CONTRACT, text_frontend="phonemes",
+                                                      languages=["kab-DZ", "fr-FR"]),
+                             hparams=hparams)
+        handle.seen = []
+        handle.phonemizer = lambda text, lang: handle.seen.append((text, lang)) or ("ˈkwɪk", dropped)
+        return handle
+
+    def test_a_file_that_carries_its_phonemizer_is_phonemized_by_it(self):
+        """The rules the voice was trained with travel in its file, so the door asks them and not an
+        installed provider -- which here would fail the test if it were asked."""
+        handle = self._voice_with_phonemizer()
+        loom.phonemizers.register("ipa", lambda text, language: pytest.fail("the provider was asked"))
+        try:
+            _model(handle).text2speech.infer("azul")
+            _model(handle).text2speech.infer("bonjour", language="fr-FR")
+        finally:
+            loom.phonemizers._PROVIDERS.pop("ipa", None)
+        assert handle.seen == [("azul", "kab-DZ"), ("bonjour", "fr-FR")], "the file's first language by default"
+        assert handle.encode_calls == ["ˈkwɪk", "ˈkwɪk"], "its IPA is encoded by the voice's own table"
+
+    def test_a_language_the_file_does_not_read_is_refused_before_the_engine(self):
+        handle = self._voice_with_phonemizer()
+        with pytest.raises(ValueError, match=r"'en' is not one this voice's phonemizer reads; it reads "
+                                             r"\['kab-DZ', 'fr-FR'\]"):
+            _model(handle).text2speech.infer("hello", language="en")
+        assert handle.seen == []
+
+    def test_text_the_phonemizer_dropped_is_reported_at_the_callers_line(self):
+        """The audio skips what the script could not read -- a number, here -- so nothing else would say
+        so. The warning points at this file, whichever of the door's paths reached it."""
+        handle = self._voice_with_phonemizer(dropped="2024")
+        model = _model(handle)
+        with pytest.warns(loom.phonemizers.UnmappedTextWarning, match="'2024' in 'kab-DZ'") as caught:
+            model.text2speech.infer("azul 2024")
+        assert caught[0].filename == __file__
+        with pytest.warns(loom.phonemizers.UnmappedTextWarning) as caught:
+            list(model.text2speech.stream("azul 2024."))
+        assert caught[0].filename == __file__
+
+    def test_a_declared_style_still_folds_the_files_phonemes(self):
+        handle = self._voice_with_phonemizer(hparams={"tts.phoneme_style": "espeak"})
+        _model(handle).text2speech.infer("quick")
+        assert handle.encode_calls[-1] == "kwˈɪk"
+
+    def test_a_lexicon_set_for_the_language_reaches_the_files_phonemizer_once(self):
+        """`loom.phonemizers.set_lexicon` routes to the file's phonemizer (ADR-145), the next time the
+        door phonemizes that language, and once per lexicon. Its script MERGES entries and nothing takes
+        them out, so a lexicon replaced after a model was given one says so instead of pretending."""
+        o2i = pytest.importorskip("orthography2ipa")
+        code = o2i.resolve("en")
+        handle = _FakeHandle([[0.0]] * 4, contract=dict(_TTS_PHONEME_CONTRACT, text_frontend="phonemes",
+                                                      languages=[code]))
+        handle.phonemizer = lambda text, lang: ("ˈkwɪk", "")
+        handle.lexicon_calls = []
+        model = _model(handle)
+        first, second = tmp_lexicon("zebra\tzˈiːbɹɑː\n"), tmp_lexicon("quick\tkwˈɪk\n")
+        try:
+            loom.phonemizers.set_lexicon(first, language="en")
+            model.text2speech.infer("zebra")
+            model.text2speech.infer("zebra")
+            assert handle.lexicon_calls == [(code, [("zebra", "zˈiːbɹɑː")])], "given once, by its code"
+            loom.phonemizers.set_lexicon(second, language="en")
+            with pytest.warns(RuntimeWarning, match="merges entries rather than replacing them"):
+                model.text2speech.infer("quick")
+            assert handle.lexicon_calls[-1] == (code, [("quick", "kwˈɪk")])
+        finally:
+            loom.phonemizers._LEXICONS.clear()
+            loom.phonemizers._ENGINES.clear()
+            loom.phonemizers._FILE_LEXICONS.clear()
+            os.unlink(first)
+            os.unlink(second)
+
+    def test_a_lexicon_for_a_script_that_takes_none_warns_once(self):
+        o2i = pytest.importorskip("orthography2ipa")
+        handle = _FakeHandle([[0.0]] * 4, contract=dict(_TTS_PHONEME_CONTRACT, text_frontend="phonemes",
+                                                      languages=[o2i.resolve("en")]))
+        handle.phonemizer = lambda text, lang: ("ˈkwɪk", "")     # lexicon_calls None: no set_lexicon
+        model = _model(handle)
+        tsv = tmp_lexicon("zebra\tzˈiːbɹɑː\n")
+        try:
+            loom.phonemizers.set_lexicon(tsv, language="en")
+            with pytest.warns(RuntimeWarning, match="takes no lexicon"):
+                model.text2speech.infer("zebra")
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                model.text2speech.infer("zebra")
+        finally:
+            loom.phonemizers._LEXICONS.clear()
+            loom.phonemizers._ENGINES.clear()
+            loom.phonemizers._FILE_LEXICONS.clear()
+            os.unlink(tsv)
+
     @pytest.mark.parametrize("style, ipa, folded", [
         # stress to the vowel; length; a word-final unstressed i stays short; ɝ by stress
         ("espeak", "ˈmɪstɝ ˈɹɛdəɫi ˈwɝk", "mˈɪstɚ ɹˈɛdəli wˈɜːk"),
@@ -1620,6 +1730,7 @@ class TestText2Speech:
         finally:
             loom.phonemizers._LEXICONS.clear()
             loom.phonemizers._ENGINES.clear()
+            loom.phonemizers._FILE_LEXICONS.clear()
             os.unlink(tsv)
 
     def test_a_lexicon_reaches_loom_and_only_loom(self):
@@ -1649,6 +1760,7 @@ class TestText2Speech:
         finally:
             loom.phonemizers._LEXICONS.clear()
             loom.phonemizers._ENGINES.clear()
+            loom.phonemizers._FILE_LEXICONS.clear()
             os.unlink(tsv)
 
     def test_a_lexicon_on_an_orthography2ipa_without_pipelines_is_refused(self):
@@ -1683,6 +1795,7 @@ class TestText2Speech:
         finally:
             loom.phonemizers._LEXICONS.clear()
             loom.phonemizers._ENGINES.clear()
+            loom.phonemizers._FILE_LEXICONS.clear()
             os.unlink(junk)
             os.unlink(good)
 

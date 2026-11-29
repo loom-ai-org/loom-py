@@ -433,3 +433,109 @@ class TestSopranoTextDoor:
 
     def test_detokenize_drops_the_prompt(self, model):
         assert model.detokenize(model.tokenize("Hi 2.")) == "hi two."
+
+
+# -- the phonemizer a voice carries (loom.cpp ADR-145) -----------------------------------------------
+
+# The script contract: `phonemize(codepoints, lang) -> ipa, dropped` with `lang` the 0-based index into
+# `loom.text.languages`, an optional `set_lexicon(lang, entries)` that merges, and the host's
+# `phonemizer_data(lang)`. Language "x" maps a -> ɑ and b -> β from its data; "y" has none, so everything
+# it is given comes back dropped.
+_PHONEMIZER = r'''
+local tables, lexicons = {}, {}
+local function table_of(lang)
+  local t = tables[lang]
+  if t == nil then
+    t = {}
+    for from, to in (phonemizer_data(lang) or ""):gmatch("(%d+)=(%d+);") do t[tonumber(from)] = tonumber(to) end
+    tables[lang] = t
+  end
+  return t
+end
+function phonemize(cps, lang)
+  local word = lexicons[lang] and lexicons[lang][table.concat(cps, ",")]
+  if word then return word, {} end
+  local t, ipa, dropped = table_of(lang), {}, {}
+  for _, cp in ipairs(cps) do
+    if t[cp] then ipa[#ipa + 1] = t[cp] else dropped[#dropped + 1] = cp end
+  end
+  return ipa, dropped
+end
+function set_lexicon(lang, entries)
+  lexicons[lang] = lexicons[lang] or {}
+  for _, e in ipairs(entries) do lexicons[lang][table.concat(e[1], ",")] = e[2] end
+end
+'''
+
+
+def _write_phoneme_voice(path, phonemizer=None, kind="lua"):
+    """A `phonemes` vocabulary with Piper's framing, and the phonemizer keys when `phonemizer` is given."""
+    w = GGUFWriter(str(path), "loom-phonemizer-fixture")
+    w.add_string("loom.architecture", "phonemizer_test")
+    w.add_string("model.graph_topology", EMPTY_TOPOLOGY)
+    w.add_tokenizer_model("phonemes")
+    w.add_array("tokenizer.ggml.tokens", ["<blank>", "<bos>", "<eos>", "ɑ", "β"])
+    w.add_int32("tokenizer.ggml.phoneme.bos_id", 1)
+    w.add_int32("tokenizer.ggml.phoneme.eos_id", 2)
+    w.add_int32("tokenizer.ggml.phoneme.blank_id", -1)
+    w.add_bool("tokenizer.ggml.phoneme.interleave_blank", False)
+    if phonemizer is not None:
+        w.add_array("loom.text.languages", ["x", "y"])
+        w.add_string("loom.phonemizer.kind", kind)
+        w.add_string("loom.phonemizer.script", phonemizer)
+        w.add_string("loom.phonemizer.data.x", "97=593;98=946;")
+    w.add_tensor("test.placeholder", np.zeros(4, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+class TestAFilesOwnPhonemizer:
+    """The binding's half of ADR-145: a `phonemes` file that carries its phonemizer loads it with the
+    vocabulary, through the engine's `loom::Tokenizer`, so the language code maps to the script's index in
+    one place for every host."""
+
+    @pytest.fixture
+    def tokenizer(self, tmp_path):
+        return loom.Model.from_file(_write_phoneme_voice(tmp_path / "voice.gguf", _PHONEMIZER)).tokenizer
+
+    def test_it_phonemizes_by_language_code_and_reports_what_it_dropped(self, tokenizer):
+        assert tokenizer.kind == "phonemes" and tokenizer.has_phonemizer
+        assert tokenizer.phonemize("ab") == ("ɑβ", ""), "no language is the file's first"
+        assert tokenizer.phonemize("ba1", "x") == ("βɑ", "1")
+        assert tokenizer.phonemize("ab", "y") == ("", "ab")
+        assert tokenizer.encode(tokenizer.phonemize("ba")[0]) == [1, 4, 3, 2], "the voice's table encodes it"
+
+    def test_a_language_the_file_does_not_declare_is_refused(self, tokenizer):
+        with pytest.raises(loom.LoomError, match="'z' is not in this file's loom.text.languages"):
+            tokenizer.phonemize("a", "z")
+
+    def test_a_lexicon_merges_into_the_one_language(self, tokenizer):
+        tokenizer.set_lexicon({"ab": "β"}, lang="y")
+        assert tokenizer.phonemize("ab", "y") == ("β", "")
+        assert tokenizer.phonemize("ab", "x") == ("ɑβ", ""), "only the language it was given"
+        tokenizer.set_lexicon({"ba": "ɑ"}, lang="y")
+        assert tokenizer.phonemize("ab", "y") == ("β", ""), "a second lexicon merges, it does not replace"
+        with pytest.raises(TypeError):
+            tokenizer.set_lexicon("ab\tβ", lang="y")
+
+    def test_a_voice_without_the_keys_has_no_phonemizer(self, tmp_path):
+        tokenizer = loom.Model.from_file(_write_phoneme_voice(tmp_path / "plain.gguf")).tokenizer
+        assert tokenizer.kind == "phonemes" and not tokenizer.has_phonemizer
+        assert tokenizer.encode("βɑ") == [1, 4, 3, 2]
+        with pytest.raises(loom.LoomError, match="carries no phonemizer"):
+            tokenizer.phonemize("ab")
+
+    def test_a_script_without_set_lexicon_refuses_a_lexicon(self, tmp_path):
+        script = _PHONEMIZER.split("function set_lexicon")[0]
+        tokenizer = loom.Model.from_file(_write_phoneme_voice(tmp_path / "v.gguf", script)).tokenizer
+        with pytest.raises(loom.LoomError, match="set_lexicon"):
+            tokenizer.set_lexicon({"ab": "β"})
+
+    def test_a_phonemizer_of_another_kind_is_a_malformed_file(self, tmp_path):
+        """A tag the engine knows with data it cannot run fails the load, as a known vocabulary tag with
+        its data missing does: that file is broken, not new."""
+        with pytest.raises(loom.LoomError, match="'python', not 'lua'"):
+            loom.Model.from_file(_write_phoneme_voice(tmp_path / "py.gguf", _PHONEMIZER, kind="python"))

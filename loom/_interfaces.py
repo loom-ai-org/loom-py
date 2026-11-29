@@ -742,7 +742,8 @@ class Text2Speech(Interface):
         """Three ways in, and which ones a given model accepts is a property of the model.
 
         `text` needs a front end that can encode it: `"vocab"` encodes it directly, `"phonemes"` runs a
-        G2P first and encodes that. A model declaring neither has no text door -- that is a step
+        G2P first and encodes that -- the phonemizer the file carries when it carries one (loom.cpp
+        ADR-145), an installed provider (`loom.phonemizers`) otherwise. A model declaring neither has no text door -- that is a step
         happening outside the engine, and the error says so rather than pretending.
 
         `phonemes` takes either the STRING a G2P produced (encoded here, through the model's own table
@@ -765,7 +766,8 @@ class Text2Speech(Interface):
         rather than speech on nearly every seed, and "female" said it on every one.
 
         `language`, for a model whose vocabulary is its front end and which declares languages, is a
-        code from `model.contract["languages"]`; for a phoneme model it picks the G2P's language.
+        code from `model.contract["languages"]`; for a phoneme model it picks the G2P's language (a
+        file's own phonemizer reads only the languages the file declares, and defaults to the first).
         Omitted, such a vocabulary model speaks the language its file names as the default
         (`loom.tts.default_language`; OmniVoice's is English).
 
@@ -1010,6 +1012,31 @@ class Text2Speech(Interface):
             "n_ref_text": float(len(ref_ids)),
         }
 
+    def _file_phonemes(self, text: str, language: str | None, contract: Mapping[str, Any]) -> str:
+        """The phonemes of `text` from the phonemizer the file carries (loom.cpp ADR-145): the rules the
+        voice was trained with, so no installed provider is asked, and none is needed.
+
+        `language` is a code from `model.contract["languages"]`, the file's first when omitted. A lexicon
+        `loom.phonemizers.set_lexicon` holds for it goes to the file's phonemizer first. What the script
+        could not read is left out of the audio, so it is reported (`UnmappedTextWarning`). A declared
+        `tts.phoneme_style` still folds the IPA, as it folds an installed provider's.
+        """
+        from . import phonemizers
+
+        declared = list(contract.get("languages") or [])
+        if language is not None and language not in declared:
+            raise ValueError(f"language={language!r} is not one this voice's phonemizer reads; it reads "
+                             f"{declared} (model.contract['languages']).")
+        lang = language if language is not None else (declared[0] if declared else "")
+        phonemizers._sync_file_lexicon(self._model, lang)
+        ipa, dropped = self._model.tokenizer.phonemize(text, lang)
+        if dropped:
+            warnings.warn(phonemizers.UnmappedTextWarning(
+                f"{self._model.path.name}'s phonemizer could not read {dropped!r} in {lang!r} and left it "
+                f"out, so the audio skips it. Spell numbers, dates and symbols out before synthesis."),
+                stacklevel=phonemizers._outside_loom())
+        return phonemizers.fold(ipa, self._phoneme_style(), language=lang)
+
     def _phoneme_style(self) -> str:
         """`loom.tts.phoneme_style`, or "" for a model that declares none (every export before it). An
         hparam rather than a contract field by ADR-020's split, like `tts.reference`: it says how the host
@@ -1104,10 +1131,10 @@ class Text2Speech(Interface):
             return [int(p) for p in phonemes]
         frontend = contract.get("text_frontend")
         if frontend == "phonemes":
-            # Two steps, and only the second is in the file: G2P is a property of the LANGUAGE and lives
-            # outside every GGUF, while the symbol table that turns its output into ids is the
-            # checkpoint's own and now travels with it. So this phonemizes here and encodes there, which
-            # is why a model with a phoneme vocabulary still needs an installed provider to take text.
+            # Two steps. The second, the symbol table that turns IPA into ids, is the checkpoint's own and
+            # travels with it. The first is in the file only when the voice carries its phonemizer
+            # (loom.cpp ADR-145); otherwise G2P is an installed provider's, which is why such a voice
+            # needs `loom-py-rt[phonemes]` to take text.
             from . import phonemizers
 
             alphabet = contract.get("phoneme_alphabet") or "ipa"
@@ -1117,6 +1144,8 @@ class Text2Speech(Interface):
                     f"so it has no text door. Pass phonemes=[...] from your own G2P, or re-export it "
                     f"with a current loom-exporter, which writes the table its checkpoint already had."
                 )
+            if self._model.tokenizer.has_phonemizer:
+                return self._model.tokenize(self._file_phonemes(text, language, contract))
             lang = language or (contract.get("languages") or ["en"])[0]
             # The conventions the checkpoint was trained in, when it declares them (`phonemizers.fold`),
             # or the style's own front end when it has one and it is installed (`phonemize_styled`).
