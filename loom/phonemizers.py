@@ -22,13 +22,20 @@ rather than kept beside it: two implementations of one conversion, selected by w
 to be installed, is the same defect the LM decode loop had in two hosts -- the same text yielding
 different audio in two environments. The registry below survives that transition unchanged; it stops
 being how phonemization is provided and remains how a caller substitutes their own.
+
+A VOICE THAT CARRIES ITS PHONEMIZER needs none of this (loom.cpp ADR-145). Its GGUF holds the rules it was
+trained with, as a script and per-language data, and the engine runs them: the text door asks the file's
+phonemizer first and falls back to the providers here only for a voice exported without one. What this
+module still does for such a voice is `set_lexicon`, whose entries the door hands to the file's phonemizer.
 """
 from __future__ import annotations
 
+import itertools
 import os
 import re
+import sys
 import warnings
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 #: `{alphabet: callable(text, language) -> str}`. Keyed by alphabet rather than by package, because what
 #: a model declares in `loom.text.phoneme_alphabet` is the alphabet it was trained on -- which provider
@@ -44,6 +51,19 @@ _LEXICONS: Dict[str, str] = {}
 #: loom's transcriptions and nothing else in the process, and building the engine once keeps the spec
 #: load off every call.
 _ENGINES: Dict[str, object] = {}
+
+#: `{resolved language: (generation, {word: ipa})}`, the entries `set_lexicon` read, kept for the voices
+#: that carry their phonemizer (loom.cpp ADR-145). The door gives them to a loaded file's phonemizer the
+#: next time it phonemizes that language, and the generation tells it whether it already has. A cleared
+#: lexicon stays as `(generation, {})`, so the door can say what it cannot undo.
+_FILE_LEXICONS: Dict[str, Tuple[int, Dict[str, str]]] = {}
+_GENERATION = itertools.count(1)
+
+
+class UnmappedTextWarning(RuntimeWarning):
+    """Text a voice's own phonemizer could not read and left out of its phonemes (loom.cpp ADR-145):
+    digits, symbols, another script. The audio skips it, so the warning names it. Number and date
+    expansion is not a phonemizer's job: spell such text out before synthesis."""
 
 
 def register(alphabet: str, phonemize: Callable[[str, str], str]) -> None:
@@ -89,6 +109,14 @@ def set_lexicon(source: Optional[str | os.PathLike] = None, *, language: str = "
     not to be taken into account. So a zero-entry lexicon warns. Reading it here is not extra work: the
     engine needs the entries before its first transcription anyway.
 
+    **A VOICE THAT CARRIES ITS PHONEMIZER** (loom.cpp ADR-145) gets the lexicon too: the text door gives the
+    entries to the file's phonemizer the next time it phonemizes `language`, through the script's
+    `set_lexicon`. That script MERGES entries into its own lexicon, and there is no call that takes them
+    out, so a lexicon replaced or cleared here leaves the earlier entries in a model that was already
+    given them, until that model is loaded again; the door warns when that happens. A script with no
+    `set_lexicon` takes no lexicon, and the door warns rather than synthesise as if it had. To give one
+    loaded voice entries directly, without orthography2ipa, use `model.tokenizer.set_lexicon`.
+
     Raises `LookupError` when orthography2ipa is not installed, or is older than 7.123 (no per-engine
     lexicon), because a lexicon set on a provider that does not exist would otherwise be accepted and
     never applied. A source that cannot be READ raises whatever reading it raises -- `FileNotFoundError`
@@ -114,10 +142,13 @@ def set_lexicon(source: Optional[str | os.PathLike] = None, *, language: str = "
     if source is None:
         _LEXICONS.pop(code, None)
         _ENGINES.pop(code, None)
+        if code in _FILE_LEXICONS:
+            _FILE_LEXICONS[code] = (next(_GENERATION), {})
         return
     entries = orthography2ipa.load_lexicon(source)      # raises before anything is replaced
     _LEXICONS[code] = str(source)
     _ENGINES[code] = orthography2ipa.G2P(code, pipeline=orthography2ipa.Pipeline(lexicon=entries))
+    _FILE_LEXICONS[code] = (next(_GENERATION), dict(entries))
     if not entries:
         warnings.warn(
             f"the lexicon at {source} holds no entries, so it will change nothing -- an empty overlay "
@@ -126,6 +157,59 @@ def set_lexicon(source: Optional[str | os.PathLike] = None, *, language: str = "
             f"`orthography2ipa.validate_lexicon_text(text)` names the lines it rejected.",
             RuntimeWarning, stacklevel=2,
         )
+
+
+def _file_lexicon(language: str) -> Optional[Tuple[int, Dict[str, str]]]:
+    """What `set_lexicon` holds for a file's language code: under that code, or under the language
+    orthography2ipa resolves it to, which is where `set_lexicon` stores it."""
+    if not _FILE_LEXICONS:
+        return None
+    if language in _FILE_LEXICONS:
+        return _FILE_LEXICONS[language]
+    try:
+        import orthography2ipa
+        return _FILE_LEXICONS.get(orthography2ipa.resolve(language))
+    except Exception:
+        return None
+
+
+def _outside_loom() -> int:
+    """The `stacklevel` that points a warning at the caller's own line, from whichever of the door's
+    paths (`infer`, `stream`, a sentence piece) reached the warning."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    frame, level = sys._getframe(1), 1
+    while frame is not None and os.path.dirname(os.path.abspath(frame.f_code.co_filename)) == here:
+        frame, level = frame.f_back, level + 1
+    return level
+
+
+def _sync_file_lexicon(model, language: str) -> None:
+    """Give a loaded voice's own phonemizer the lexicon `set_lexicon` holds for `language`, once per
+    lexicon. The script merges entries, so what an earlier lexicon gave this model stays; say so."""
+    held = _file_lexicon(language)
+    given = model.__dict__.setdefault("_file_lexicons", {})   # {language: (generation, had entries)}
+    previous = given.get(language)
+    if held is None or (previous is not None and previous[0] == held[0]):
+        return
+    generation, entries = held
+    if previous is not None and previous[1]:
+        warnings.warn(
+            f"{model.path.name}'s phonemizer already has the entries of an earlier lexicon for "
+            f"{language!r}, and its script merges entries rather than replacing them: they stay until the "
+            f"model is loaded again. Load it again for the new lexicon alone.",
+            RuntimeWarning, stacklevel=_outside_loom())
+    if entries:
+        try:
+            model.tokenizer.set_lexicon(entries, lang=language)
+        except Exception as e:
+            if "set_lexicon" not in str(e):
+                raise
+            warnings.warn(
+                f"{model.path.name}'s phonemizer takes no lexicon (its script defines no `set_lexicon`), "
+                f"so the lexicon set for {language!r} is not used with it.",
+                RuntimeWarning, stacklevel=_outside_loom())
+            entries = {}
+    given[language] = (generation, bool(entries))
 
 
 def lexicons() -> Dict[str, str]:

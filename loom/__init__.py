@@ -1161,6 +1161,35 @@ class Tokenizer:
     def decode(self, ids: Sequence[float | int]) -> str:
         return self._handle.decode([int(i) for i in ids])
 
+    # -- the phonemizer a voice carries (loom.cpp ADR-145) -------------------------------------------
+
+    @property
+    def has_phonemizer(self) -> bool:
+        """Whether this `phonemes` vocabulary comes with the rule-based phonemizer its voice was trained
+        with (`loom.phonemizer.*`). `text2speech.infer(text)` then needs no installed provider."""
+        return bool(self._handle.has_phonemizer())
+
+    def phonemize(self, text: str, lang: str | None = None) -> tuple[str, str]:
+        """Text to IPA through the file's phonemizer: `(ipa, dropped)`, where `dropped` is the text it
+        could not read and left out, in order (digits, symbols, another script). `lang` is a code from
+        `model.contract["languages"]`; omitted, the file's first. :meth:`encode` takes the IPA.
+
+        Raises for a file without a phonemizer and for a language it does not declare."""
+        ipa, dropped = self._handle.phonemize(text, "" if lang is None else lang)
+        return str(ipa), str(dropped)
+
+    def set_lexicon(self, entries: Mapping[str, str], lang: str | None = None) -> None:
+        """Merge `{word: ipa}` entries into this loaded file's phonemizer for `lang` (the first language
+        when omitted). They last until the model is loaded again; there is no call that takes them out.
+        `loom.phonemizers.set_lexicon` reaches every such voice and reads the lexicon formats
+        orthography2ipa reads; this is the direct door, and needs no orthography2ipa.
+
+        Raises when the file's script takes no lexicon."""
+        if isinstance(entries, (str, bytes)) or not isinstance(entries, Mapping):
+            raise TypeError(f"entries is a {{word: ipa}} mapping, not {type(entries).__name__}")
+        self._handle.set_lexicon("" if lang is None else lang,
+                                 [(str(word), str(ipa)) for word, ipa in entries.items()])
+
     def __repr__(self) -> str:
         lang = f" lang={self.default_lang!r}" if self.default_lang else ""
         return f"<loom.Tokenizer {self.kind!r} size={self.size}{lang}>"

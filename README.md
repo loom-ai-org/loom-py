@@ -47,7 +47,7 @@ pip install "loom-py-rt[hub]"          # + from_pretrained() from the Hugging Fa
 | Extra | Adds |
 |---|---|
 | `[hub]` | `loom.Model.from_pretrained(...)` |
-| `[phonemes]` | text input for the models that take phonemes (Kokoro, Paradee, Piper VITS, Vaniq-Edge, sanoTTS, Vocetta2, tiny-voca, AuroraTTS, Matcha, StyleTTS2) |
+| `[phonemes]` | text input for the models that take phonemes (Kokoro, Paradee, Piper VITS, Vaniq-Edge, sanoTTS, Vocetta2, tiny-voca, AuroraTTS, Matcha, StyleTTS2). A voice whose file carries its phonemizer ([ADR-145](https://github.com/loom-ai-org/loom.cpp/blob/main/docs/adrs/adr-145-a-phoneme-voice-carries-its-rule-based-phonemizer.md)) takes text without it |
 | `[vulkan]` · `[cuda]` · `[metal]` | a GPU backend, as a small add-on package |
 
 Wheels on PyPI cover Linux x86-64 and ARM64 (Raspberry Pi 3/4/5 on 64-bit Raspberry Pi OS, Jetson,

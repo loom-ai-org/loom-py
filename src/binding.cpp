@@ -84,7 +84,12 @@ public:
             // their checkpoints always carried was exported (loom/core/phoneme_vocab.h). `tokenize`
             // takes IPA and returns model-ready ids, assembly included -- the same shape Supertonic's
             // grapheme table already had, one step further down the pipeline.
-            tokenizer->phoneme_ = loom::PhonemeVocab::load(model);
+            //
+            // Through the engine's `loom::Tokenizer` (ADR-139) rather than `PhonemeVocab` directly,
+            // because for this family it also loads the rule-based phonemizer a file may carry
+            // (loom.cpp ADR-145) and maps a language code to it. That mapping then has one copy, the
+            // engine's, for loom-py, `loom_cli` and the web binding alike.
+            tokenizer->phonemes_ = loom::Tokenizer::load(model);
         } else if (tokenizer->kind_ == "ctc") {
             tokenizer->ctc_ = loom::CtcVocab::load(model);
         } else if (tokenizer->kind_ == "supertonic") {
@@ -140,7 +145,7 @@ public:
     }
 
     bool valid() const {
-        return spm_ || bpe_ || wordpiece_ || byte_ || supertonic_ || phoneme_ || ctc_ || f5_ ||
+        return spm_ || bpe_ || wordpiece_ || byte_ || supertonic_ || phonemes_ || ctc_ || f5_ ||
                chatterbox_ || pocket_tts_ || voxcpm_ || cosyvoice3_ || soprano_ || plamo_ || kale_tts_;
     }
     const std::string& kind() const { return kind_; }
@@ -150,7 +155,7 @@ public:
         if (bpe_) return bpe_->size();
         if (wordpiece_) return wordpiece_->size();
         if (byte_) return byte_->size();
-        if (phoneme_) return phoneme_->size();
+        if (phonemes_) return phonemes_->size();
         if (ctc_) return ctc_->size();
         if (f5_) return f5_->size();
         if (chatterbox_) return chatterbox_->size();
@@ -184,7 +189,7 @@ public:
         if (bpe_) return bpe_->encode(text);
         if (wordpiece_) return wordpiece_->encode(text);
         if (byte_) return byte_->encode(text);
-        if (phoneme_) return phoneme_->encode(text);
+        if (phonemes_) return phonemes_->encode(text);
         // TABLE ids, not graph ids: the driver adds the filler-token offset the embedding reserves
         // row 0 for, the same way it does for a caller who built the ids elsewhere.
         if (f5_) return f5_->encode(text);
@@ -203,7 +208,7 @@ public:
         if (bpe_) return bpe_->decode(ids);
         if (wordpiece_) return wordpiece_->decode(ids);
         if (byte_) return byte_->decode(ids);
-        if (phoneme_) return phoneme_->decode(ids);
+        if (phonemes_) return phonemes_->decode(ids);
         if (ctc_) return ctc_->decode(ids);
         if (f5_) return f5_->decode(ids);
         if (chatterbox_) return chatterbox_->decode(ids);
@@ -219,8 +224,26 @@ public:
     // Empty for every family that has no such concept, which is every family but supertonic.
     std::string default_lang() const { return supertonic_ ? supertonic_->default_lang() : std::string{}; }
 
+    // The rule-based phonemizer a "phonemes" file carries (loom.cpp ADR-145). `lang` is a code from
+    // `loom.text.languages`, empty for the first; the engine refuses a code the file does not declare.
+    bool has_phonemizer() const { return phonemes_ && phonemes_->has_phonemizer(); }
+    loom::RuleBasedPhonemizer::Result phonemize(const std::string& text, const std::string& lang) const {
+        return require_phonemizer().phonemize(text, lang);
+    }
+    void set_lexicon(const std::string& lang,
+                     const std::vector<std::pair<std::string, std::string>>& entries) const {
+        require_phonemizer().set_lexicon(lang, entries);
+    }
+
 private:
     Tokenizer() = default;
+    const loom::Tokenizer& require_phonemizer() const {
+        if (!has_phonemizer()) {
+            throw loom::SchemaError("this file carries no phonemizer (no `loom.phonemizer.kind`): its "
+                                    "phonemes come from an installed provider, `loom.phonemizers`");
+        }
+        return *phonemes_;
+    }
     std::string kind_;
     std::unique_ptr<loom::Vocab> spm_;
     std::unique_ptr<loom::BpeVocab> bpe_;
@@ -228,7 +251,7 @@ private:
     std::unique_ptr<loom::ByteVocab> byte_;
     std::unique_ptr<loom::SupertonicTextVectorizer> supertonic_;
     std::unique_ptr<loom::PlamoVocab> plamo_;
-    std::unique_ptr<loom::PhonemeVocab> phoneme_;
+    std::unique_ptr<loom::Tokenizer> phonemes_;  // the engine's dispatch, for its phonemizer
     std::unique_ptr<loom::CtcVocab> ctc_;
     std::unique_ptr<loom::F5Vocab> f5_;
     std::unique_ptr<loom::ChatterboxVocab> chatterbox_;
@@ -506,6 +529,18 @@ public:
         return require_tokenizer().encode(text, lang);
     }
     std::string decode(const std::vector<int32_t>& ids) const { return require_tokenizer().decode(ids); }
+
+    // The phonemizer the file carries, if any (loom.cpp ADR-145): text to IPA, and what the script
+    // could not read, which the Python layer warns about.
+    bool has_phonemizer() const { return tokenizer_ && tokenizer_->has_phonemizer(); }
+    py::tuple phonemize(const std::string& text, const std::string& lang) const {
+        const loom::RuleBasedPhonemizer::Result result = require_tokenizer().phonemize(text, lang);
+        return py::make_tuple(result.ipa, result.dropped);
+    }
+    void set_lexicon(const std::string& lang,
+                     const std::vector<std::pair<std::string, std::string>>& entries) const {
+        require_tokenizer().set_lexicon(lang, entries);
+    }
 
     std::vector<std::string> topologies() const { return names_; }
     std::string architecture() const { return model_->architecture(); }
@@ -1126,6 +1161,9 @@ PYBIND11_MODULE(_loom, m) {
         .def("tokenizer_default_lang", &Model::tokenizer_default_lang)
         .def("encode", &Model::encode, py::arg("text"), py::arg("lang") = std::string{})
         .def("decode", &Model::decode, py::arg("ids"))
+        .def("has_phonemizer", &Model::has_phonemizer)
+        .def("phonemize", &Model::phonemize, py::arg("text"), py::arg("lang") = std::string{})
+        .def("set_lexicon", &Model::set_lexicon, py::arg("lang"), py::arg("entries"))
         // The same bytes before UTF-8 decoding: a token stream stops between any two tokens, and a
         // byte-level BPE token can end inside a character, which `decode`'s strict str would refuse.
         .def("decode_bytes", [](const Model& self, const std::vector<int32_t>& ids) {
