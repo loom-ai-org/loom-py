@@ -132,15 +132,24 @@ def test_a_name_not_on_disk_is_fetched_from_the_models_hub_repo(model, tmp_path,
     remote = _voice(tmp_path / "remote_src" / "remote.gguf", [6.0, 6.0], name="remote")
     fetched = []
 
+    class EntryNotFoundError(Exception):
+        pass
+
     hub = types.ModuleType("huggingface_hub")
+    hub.utils = types.ModuleType("huggingface_hub.utils")
+    hub.utils.EntryNotFoundError = EntryNotFoundError
+    hub.utils.LocalEntryNotFoundError = type("LocalEntryNotFoundError", (EntryNotFoundError,), {})
     hub.list_repo_files = lambda repo_id, revision=None, token=None: ["model.gguf", "voices/remote.gguf"]
 
     def hf_hub_download(repo_id, filename, revision=None, cache_dir=None, token=None):
+        if filename.endswith(".sig"):  # this repo publishes no signatures (test_signatures.py has one that does)
+            raise EntryNotFoundError(filename)
         fetched.append((repo_id, filename, revision))
         return str(remote)
 
     hub.hf_hub_download = hf_hub_download
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.utils", hub.utils)
     model._hub = dict(repo_id="loom-ai-org/x", revision="abc", cache_dir=None, token=None)
     assert "remote" in model.voices
     assert model.text2speech.infer(tokens=[5], voice="remote").samples == [6.0, 6.0]

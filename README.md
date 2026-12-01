@@ -255,6 +255,26 @@ loom.devices()                                     # what this install can reach
 Install a GPU backend with `pip install "loom-py-rt[vulkan]"` (or `[cuda]`, `[metal]`). Anything a
 backend cannot run falls back to the CPU on its own.
 
+## Signed model files
+
+A model file carries code (its driver script), so the engine checks who published it before reading
+it. `model.gguf` is signed by `model.gguf.sig` beside it, and only files signed by a key you trust
+load. `from_pretrained` and voices fetched by name download the signature along with the file.
+
+```python
+import os
+os.environ["LOOM_VERIFY"] = "warn"   # load your own unsigned exports, with a warning
+```
+
+* `LOOM_VERIFY=require` (the default): only files signed by a trusted key load.
+* `LOOM_VERIFY=warn`: a file that does not match its signature is still refused; an unsigned one loads.
+* `LOOM_VERIFY=off`: no check.
+
+The engine reads the variable at every load. Trusted keys are the ones built in, the files
+`LOOM_TRUSTED_KEYS` names, and `~/.config/loom/trusted_keys`. A machine hashes each file once and
+remembers it, so only the first load pays for the check. Signing your own files, and the details:
+[loom.cpp's README](https://github.com/loom-ai-org/loom.cpp#signed-model-files).
+
 ## Contributing
 
 Clone with `--recursive`, since the engine is a submodule:

@@ -126,18 +126,32 @@ class TestInputCoercion:
             loom._as_value("thing", object())
 
 
+class _EntryNotFound(Exception):
+    pass
+
+
+class _LocalEntryNotFound(_EntryNotFound):
+    pass
+
+
 class _FakeHub(types.ModuleType):
-    """Enough `huggingface_hub` to exercise the file-picking rule without a network."""
+    """Enough `huggingface_hub` to exercise the file-picking rule without a network. A file the repo
+    does not have -- the `.sig` `download` also asks for (loom.cpp ADR-148) -- is a not-found error, as
+    on the Hub."""
 
     def __init__(self, files, name="huggingface_hub"):
         super().__init__(name)
         self._files = files
         self.downloaded = None
+        self.utils = types.ModuleType(f"{name}.utils")
+        self.utils.EntryNotFoundError, self.utils.LocalEntryNotFoundError = _EntryNotFound, _LocalEntryNotFound
 
     def list_repo_files(self, repo_id, revision=None, token=None):
         return self._files
 
     def hf_hub_download(self, repo_id, filename, revision=None, cache_dir=None, token=None):
+        if filename not in self._files:
+            raise _EntryNotFound(f"404 {filename}")
         self.downloaded = filename
         return f"/cache/{repo_id}/{filename}"
 
@@ -146,6 +160,7 @@ class TestHubFileSelection:
     def _with_hub(self, monkeypatch, files):
         fake = _FakeHub(files)
         monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+        monkeypatch.setitem(sys.modules, "huggingface_hub.utils", fake.utils)
         return fake
 
     def test_a_single_gguf_needs_no_filename(self, monkeypatch):
