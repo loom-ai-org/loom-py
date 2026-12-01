@@ -84,7 +84,7 @@ metal = ["loom-py-rt-metal == 1.0.0"]
 # are unreachable with a fake handle (they are decisions the C++ makes at load time), and mocking them
 # would test the mock. It stays a TEST dependency: nothing in the shipped package reads or writes GGUF
 # from Python.
-test = ["pytest>=7", "gguf>=0.10", "numpy"]
+test = ["pytest>=7", "gguf>=0.10", "numpy", "cryptography>=42"]  # cryptography: signing in test_signatures.py
 
 [project.urls]
 Homepage = "https://github.com/loom-ai-org/loom-py"

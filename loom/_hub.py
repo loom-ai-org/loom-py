@@ -7,9 +7,13 @@ load a model from disk.
 from __future__ import annotations
 
 import os
-from pathlib import Path
+import re
+import warnings
+from pathlib import Path, PurePosixPath
 
 GGUF_SUFFIX = ".gguf"
+SIGNATURE_SUFFIX = ".sig"
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 def _require_hub():
@@ -56,10 +60,49 @@ def download(
             )
         filename = candidates[0]
 
-    return Path(hub.hf_hub_download(
+    path = Path(hub.hf_hub_download(
         repo_id=repo_id, filename=filename, revision=revision,
         cache_dir=str(cache_dir) if cache_dir else None, token=token,
     ))
+    _fetch_signature(hub, path, repo_id, filename, revision, cache_dir, token)
+    return path
+
+
+def _fetch_signature(hub, path: Path, repo_id, filename, revision, cache_dir, token) -> None:
+    """Download `<filename>.sig` beside `path`, which is where the engine looks for it (loom.cpp ADR-148).
+
+    Nothing here checks it: the engine does, when the file is loaded, under `LOOM_VERIFY`. So a repo with no
+    signature is not an error HERE; under `require` (the default) the engine refuses the file and says why.
+
+    **Same commit as the file.** `revision` may be a branch, and the repo can change between the two
+    downloads. The snapshot directory `hf_hub_download` put the file in is named by its commit, so the
+    signature is asked for at that commit.
+
+    **A signature that could not be fetched is not one that does not exist.** Offline (`HF_HUB_OFFLINE`,
+    or no network) with no cached copy, this warns with the reason and lets the engine decide, rather than
+    letting a refusal say only "no signature". Any other failure -- authentication, a server error --
+    raises, as the file's own download would have.
+    """
+    from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError  # noqa: PLC0415
+
+    snapshot = path.parents[len(PurePosixPath(filename).parts) - 1]
+    at = snapshot.name if _COMMIT.fullmatch(snapshot.name) else revision
+    name = f"{filename}{SIGNATURE_SUFFIX}"
+    try:
+        signature = Path(hub.hf_hub_download(
+            repo_id=repo_id, filename=name, revision=at,
+            cache_dir=str(cache_dir) if cache_dir else None, token=token,
+        ))
+    except LocalEntryNotFoundError as e:  # a subclass of EntryNotFoundError: test it first
+        warnings.warn(f"could not fetch {name} from {repo_id} to check {filename} ({e}); whether the file "
+                      f"loads without it is LOOM_VERIFY's decision", RuntimeWarning, stacklevel=3)
+        return
+    except EntryNotFoundError:
+        return  # the repo publishes no signature for this file
+    beside = path.with_name(path.name + SIGNATURE_SUFFIX)
+    if signature != beside:
+        warnings.warn(f"{name} was downloaded to {signature}, not beside {path}, so the engine will not find "
+                      f"it", RuntimeWarning, stacklevel=3)
 
 
 def list_files(repo_id: str, prefix: str, revision: str = "main", token: str | None = None) -> list[str]:
