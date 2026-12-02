@@ -69,6 +69,10 @@ class TestPackage:
             "contract_of",
             "download",
             "__version__",
+            # Which publishers' keys this machine trusts (loom.cpp ADR-149): loom/_trust.py.
+            "trust_key",
+            "trusted_keys",
+            "untrust_key",
         ]
         assert isinstance(loom.__version__, str)
 
@@ -953,7 +957,7 @@ class TestDeviceIsPassedThroughAndReadBack:
         gguf.write_bytes(b"")
         seen = []
         monkeypatch.setattr(loom._loom, "Model",
-                            lambda path, device, verify="": seen.append((path, device)) or _FakeHandle([]))
+                            lambda path, device, *_: seen.append((path, device)) or _FakeHandle([]))
         loom.Model.from_file(gguf)
         loom.Model.from_file(gguf, device="cpu")
         # An empty default rather than "cpu": a wheel built with a GPU backend should use it without
@@ -964,9 +968,11 @@ class TestDeviceIsPassedThroughAndReadBack:
         gguf = tmp_path / "m.gguf"
         gguf.write_bytes(b"")
         monkeypatch.setattr(loom, "download", lambda *a, **k: gguf)
+        monkeypatch.setattr(loom, "_require_hub", lambda: None)
+        monkeypatch.setattr(loom, "resolve_filename", lambda hub, repo, filename, *a: filename or "m.gguf")
         seen = []
         monkeypatch.setattr(loom._loom, "Model",
-                            lambda path, device, verify="": seen.append(device) or _FakeHandle([]))
+                            lambda path, device, *_: seen.append(device) or _FakeHandle([]))
         loom.Model.from_pretrained("org/repo", device="Vulkan0")
         assert seen == ["Vulkan0"]
 
@@ -976,10 +982,10 @@ class TestDeviceIsPassedThroughAndReadBack:
         gguf = tmp_path / "m.gguf"
         gguf.write_bytes(b"")
         note = "'auto' chose CPU: Vulkan0 (a GPU) has 2.95 GB free and the weights need 4.31 GB"
-        monkeypatch.setattr(loom._loom, "Model", lambda path, device, verify="": _FakeHandle([], selection_note=note))
+        monkeypatch.setattr(loom._loom, "Model", lambda path, device, *_: _FakeHandle([], selection_note=note))
         with pytest.warns(RuntimeWarning, match="Vulkan0 .* has 2.95 GB free"):
             loom.Model.from_file(gguf)
-        monkeypatch.setattr(loom._loom, "Model", lambda path, device, verify="": _FakeHandle([]))
+        monkeypatch.setattr(loom._loom, "Model", lambda path, device, *_: _FakeHandle([]))
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             loom.Model.from_file(gguf)

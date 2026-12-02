@@ -27,13 +27,15 @@ import codecs
 import os
 import sys
 import warnings
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
 from . import _loom
 from . import phonemizers
-from ._hub import download, list_files
+from . import _trust
+from ._hub import _require_hub, download, list_files, resolve_filename
+from ._trust import trust_key, trusted_keys, untrust_key
 from ._interfaces import (ALL_INTERFACES, Audio, AudioClasses, Classification, Codes2Speech,
                           CodecStream, CodesStream, FrameEmbeddings, FrameStream, Interface,
                           SpeechStream,
@@ -45,7 +47,8 @@ __all__ = ["Model", "Voice", "Tokenizer", "Transcription", "TextStream", "Speech
            "AudioClasses", "FrameEmbeddings",
            "Interface", "UnsupportedTask", "Text2Text", "Speech2Text", "Text2Speech", "Text2Class",
            "Text2Codes", "Codes2Speech", "Speech2Class", "Speech2Embeddings",
-           "phonemizers", "LoomError", "devices", "contract_of", "download", "__version__"]
+           "phonemizers", "LoomError", "devices", "contract_of", "download", "__version__",
+           "trust_key", "trusted_keys", "untrust_key"]
 
 
 def _register_backend_paths() -> None:
@@ -118,7 +121,12 @@ def _verify_policy(verify: "bool | str | None") -> str:
     raise ValueError(f"verify={verify!r}: it is None (LOOM_VERIFY decides), True, False, or one of {_POLICIES}")
 
 
-def contract_of(path: str | Path, verify: "bool | str | None" = None) -> dict:
+def _keys(trusted_keys) -> list[str]:
+    """`trusted_keys=` as key lines: None is none, else a line, a `.pub` file, or several."""
+    return [] if trusted_keys is None else _trust.key_lines(trusted_keys)
+
+
+def contract_of(path: str | Path, verify: "bool | str | None" = None, trusted_keys=None) -> dict:
     """What a loom GGUF declares itself to be, read from the file's metadata alone.
 
     The same dict as :attr:`Model.contract`, and the same code builds it -- but without loading the
@@ -133,13 +141,15 @@ def contract_of(path: str | Path, verify: "bool | str | None" = None) -> dict:
             model = loom.Model.from_file(path)
 
     Everything metadata-shaped is there; nothing that needs a weight is, because no weight was read.
-    The file's signature is checked first, as for a load; `verify` is :meth:`Model.from_file`'s.
+    The file's signature is checked first, as for a load; `verify` and `trusted_keys` are
+    :meth:`Model.from_file`'s.
     """
     policy = _verify_policy(verify)
+    keys = _keys(trusted_keys)
     resolved = Path(path).expanduser()
     if not resolved.is_file():
         raise FileNotFoundError(f"no such model file: {resolved}")
-    return _loom.contract_of(str(resolved), policy)
+    return _loom.contract_of(str(resolved), policy, keys)
 
 
 
@@ -204,7 +214,7 @@ class Model:
 
     @classmethod
     def from_file(cls, path: str | os.PathLike, device: str = "",
-                  verify: "bool | str | None" = None) -> "Model":
+                  verify: "bool | str | None" = None, trusted_keys=None) -> "Model":
         """Load a GGUF from disk.
 
         `device` says where it runs: `""` (the default) defers to `$LOOM_DEVICE` and then to
@@ -233,14 +243,21 @@ class Model:
         * `"warn"`: an unsigned file, or one by a key you do not trust, loads with a warning; a file that
           does not match its signature is still refused.
 
-        It holds for this load and the voice files this model loads, and nothing else: another load, on
-        this thread or another, still gets `LOOM_VERIFY`.
+        `trusted_keys` are publishers' keys trusted for this load, besides the ones this machine trusts
+        (see :func:`loom.trust_key`): a `.pub` line (`ed25519 <base64 key> [name]`), a `.pub` file, or a
+        list of either.
+
+        Both hold for this load and the voice files this model loads, and nothing else: another load, on
+        this thread or another, still gets `LOOM_VERIFY` and the machine's keys.
         """
-        policy = _verify_policy(verify)
+        return cls._open(path, device, _verify_policy(verify), _keys(trusted_keys), origin="")
+
+    @classmethod
+    def _open(cls, path, device: str, policy: str, keys: list[str], origin: str) -> "Model":
         resolved = Path(path).expanduser()
         if not resolved.is_file():
             raise FileNotFoundError(f"no such model file: {resolved}")
-        handle = _loom.Model(str(resolved), device, policy)
+        handle = _loom.Model(str(resolved), device, policy, keys, origin)
         # A warning rather than silence: the caller asked for the best device and got a slower one.
         note = handle.device_selection_note()
         if note:
@@ -257,6 +274,7 @@ class Model:
         token: str | None = None,
         device: str = "",
         verify: "bool | str | None" = None,
+        trusted_keys=None,
     ) -> "Model":
         """Download a GGUF from a HuggingFace repo and load it.
 
@@ -264,13 +282,26 @@ class Model:
         single-model repo has; when it holds several, the error lists them rather than guessing, since
         picking one for you is how somebody ends up benchmarking a quantisation they did not choose.
 
-        `device` and `verify` are passed through to :meth:`from_file`. The file's signature is
-        downloaded with it either way.
+        `device`, `verify` and `trusted_keys` are :meth:`from_file`'s. The file's signature is downloaded
+        with it either way, and a key trusted for `hf://<repo_id>/*` vouches for it.
+
+        **A third party's key is pinned on first use** (loom.cpp ADR-149). Under `require`, for a repo
+        outside loom-ai-org and with no `trusted_keys` given, the repo's own `*.pub` is trusted for that
+        repo the first time, with a warning, and recorded in the user's trusted-keys file. From then on a
+        key there that was not pinned is refused before anything is downloaded: a repo whose key changes
+        may have been taken over. `trusted_keys` skips this.
         """
-        _verify_policy(verify)  # a bad value fails before the download, not after it
-        model = cls.from_file(download(repo_id, filename=filename, revision=revision,
-                                       cache_dir=cache_dir, token=token), device=device, verify=verify)
-        model._hub = dict(repo_id=repo_id, revision=revision, cache_dir=cache_dir, token=token)
+        policy = _verify_policy(verify)  # a bad value fails before the download, not after it
+        keys = _keys(trusted_keys)
+        hub = _require_hub()
+        filename = resolve_filename(hub, repo_id, filename, revision, token)
+        if trusted_keys is None and _trust.effective_policy(policy) == "require":
+            _trust.pin_repo_keys(hub, repo_id, revision, cache_dir, token)
+        path = download(repo_id, filename=filename, revision=revision, cache_dir=cache_dir, token=token)
+        model = cls._open(path, device, policy, keys, origin=f"hf://{repo_id}/{filename}")
+        # The snapshot's root, so a voice found in it is known to come from the repo (its origin).
+        root = path.parents[len(PurePosixPath(filename).parts) - 1]
+        model._hub = dict(repo_id=repo_id, revision=revision, cache_dir=cache_dir, token=token, root=root)
         return model
 
     # -- what the file says about itself -------------------------------------------------------
@@ -393,7 +424,13 @@ class Model:
                 raise FileNotFoundError(
                     f"no voice {name!r} for {self._path.name}: looked for {path}. "
                     f"Available by name: {self.voices or 'none'}")
-        loaded = self._handle.load_voice(str(path))
+        origin = ""  # its own path, unless it is in the snapshot of the repo the model came from
+        if self._hub is not None and self._hub.get("root") is not None:
+            try:
+                origin = f"hf://{self._hub['repo_id']}/{path.relative_to(self._hub['root']).as_posix()}"
+            except ValueError:
+                pass
+        loaded = self._handle.load_voice(str(path), origin)
         return Voice(name=loaded["name"] or path.stem, license=loaded["license"],
                      origin=loaded["origin"], inputs=dict(loaded["inputs"]), path=path)
 

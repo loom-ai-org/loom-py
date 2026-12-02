@@ -277,9 +277,61 @@ load in the process:
 * `LOOM_VERIFY=off`, or `verify=False`: no check.
 
 The engine reads the variable at every load. Trusted keys are the ones built in, the files
-`LOOM_TRUSTED_KEYS` names, and `~/.config/loom/trusted_keys`. A machine hashes each file once and
-remembers it, so only the first load pays for the check. Signing your own files, and the details:
-[loom.cpp's README](https://github.com/loom-ai-org/loom.cpp#signed-model-files).
+`LOOM_TRUSTED_KEYS` names, and `~/.config/loom/trusted_keys`.
+
+A machine hashes each file once and remembers it, so only the first load pays for the check.
+
+### Trusting other publishers
+
+loom-ai-org's models are signed by a key built into the engine, so they need nothing. For anyone
+else's, trust the publisher's key, limited with a scope to the models it may vouch for: `hf://acme/*`
+is every repo of the Hub user acme, `/srv/models/acme/*` a directory.
+
+```python
+loom.trust_key("acme.pub", scope="hf://acme/*")      # python -m loom trust add acme.pub --scope 'hf://acme/*'
+loom.trusted_keys()                                  # python -m loom trust list
+loom.untrust_key("56475aa75463474c")                 # python -m loom trust remove 56475aa75463474c
+loom.Model.from_file("model.gguf", trusted_keys="acme.pub")   # this load only, nothing saved
+```
+
+`trust_key` takes a `.pub` file or its line (`ed25519 <base64 key> name`) and writes it to
+`~/.config/loom/trusted_keys`, keeping what else is there. Without a scope a key vouches for every
+file, so give a third party's key one: then it cannot vouch for anyone else's models. `untrust_key`
+edits only that file: a built-in key, or one from a file `LOOM_TRUSTED_KEYS` names, is reported
+rather than removed.
+
+### A key accepted on first use
+
+If you have not trusted a publisher yourself, `from_pretrained` from a repo outside loom-ai-org (under
+`require`, and without `trusted_keys=`) looks for the repo's top-level `*.pub` before downloading the
+model. **One key per Hub owner:**
+
+* The first time you use a repo of an owner, its key is trusted for `hf://<owner>/*` and you get a
+  warning: `trusting key ... for hf://acme/*, every repo of acme, on first use`. It is saved in your
+  `trusted_keys` with a `# pinned on first use from ...` comment.
+* From then on every repo of that owner must be signed by that key. A repo of theirs showing a
+  different key is refused before anything is downloaded, and so is a repo publishing more than one
+  key. Another owner is another domain, with its own key.
+
+What to watch out for:
+
+* **The first use is trusted on the repo's word.** A key that came from the repo shows the files are
+  the ones its owner signed, not who the owner is: whoever controls a repo can sign anything with a key
+  of their own. Read the warning and compare the key id with one the publisher shows elsewhere (their
+  website, their model card). If it does not match, `python -m loom trust remove <id>`.
+* **A refused key change is the protection working**: the repo may have been taken over. If the
+  publisher really did replace its key, confirm that with them outside the repo, then
+  `python -m loom trust remove <old id> --scope 'hf://<owner>/*'` and load again.
+* **Trusting the publisher yourself first** (`trust_key(..., scope="hf://<owner>/*")`, with a key you
+  got from them directly) skips the first-use guess: your key is the pin.
+
+### Publishing your own models
+
+Make a key pair once with `loom-sign keygen acme` (`pip install "loom-exporter[sign]"`), sign as you
+export with `loom-export ... --sign-key acme.key`, and upload `model.gguf`, `model.gguf.sig` and
+`acme.pub` together. Use the same key for all your repos: users accept one key per Hub owner. The
+whole guide, including keeping the secret half safe: [loom.cpp's
+README](https://github.com/loom-ai-org/loom.cpp#publishing-your-own-models).
 
 ## Contributing
 

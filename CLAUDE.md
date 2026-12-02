@@ -35,9 +35,11 @@ pytest tests/gate    # a real GGUF, via LOOM_TEST_MODEL (+ LOOM_TEST_MODEL_INPUT
 The engine refuses unsigned files by default (loom.cpp ADR-148), so `tests/ci/conftest.py` sets
 `LOOM_VERIFY=off` for test-written GGUFs and `tests/gate/conftest.py` sets `warn`; a value already in the
 environment wins. `tests/ci/test_signatures.py` sets each policy itself. The check is the engine's;
-loom-py's part is fetching `<file>.sig` beside a Hub download (`loom/_hub.py`) and the per-load
-`verify=` argument, which `src/binding.cpp` passes to the engine's loaders as their `verify` argument
-(the model's voices use the model's).
+loom-py's part is fetching `<file>.sig` beside a Hub download (`loom/_hub.py`); the per-load `verify=` and
+`trusted_keys=`, which `src/binding.cpp` passes to the engine's loaders as `trust::Options` with the file's
+origin (`hf://<repo>/<file>` for a Hub download; a model's voices use the model's policy and keys); and
+`loom/_trust.py`: the user's trusted-keys file (`trust_key`, `python -m loom trust`) and pinning a
+third-party repo's `*.pub` on first use (loom.cpp ADR-149).
 
 ## The build is SHARED, and every backend is loaded at run time
 
