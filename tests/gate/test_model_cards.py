@@ -430,6 +430,11 @@ def run_card(name, gguf, readme, jfk, tmp_path, monkeypatch):
     if voice is not None:
         (tmp_path / "voices").mkdir(exist_ok=True)
         (tmp_path / "voices" / "me.gguf").write_bytes(voice.read_bytes())
+        # Its signature goes with it, or a run under LOOM_VERIFY=require refuses the copy for having none
+        # (loom.cpp ADR-148). The engine does not check the signed name, so the rename keeps it valid.
+        signature = voice.with_name(voice.name + ".sig")
+        if signature.is_file():
+            (tmp_path / "voices" / "me.gguf.sig").write_bytes(signature.read_bytes())
     ns = {"loom": loom, "audio": jfk}
     _CARD_NAMESPACES.append(ns)
     # A PRECONDITION STOPS THE BLOCK BUT DOES NOT DISCARD WHAT IT ALREADY DID, and the first version
