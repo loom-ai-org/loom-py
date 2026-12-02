@@ -218,29 +218,32 @@ class _LocalEntryNotFound(_EntryNotFound):  # as in huggingface_hub: the offline
 def hub(tmp_path, monkeypatch):
     """A stand-in `huggingface_hub` serving `tmp_path/repo` the way the real cache lays a download out:
     `snapshots/<commit>/<filename>`. `hub.calls` records (filename, revision); `hub.fail[filename]` is
-    raised instead of serving that file."""
+    raised instead of serving that file. `hub.repos[repo_id]` serves another repo from its own directory, into
+    its own snapshot."""
     repo = tmp_path / "repo"
-    snapshot = tmp_path / "cache" / "models--org--m" / "snapshots" / COMMIT
     module = types.ModuleType("huggingface_hub")
     utils = types.ModuleType("huggingface_hub.utils")
     utils.EntryNotFoundError, utils.LocalEntryNotFoundError = _EntryNotFound, _LocalEntryNotFound
     module.utils = utils
-    module.calls, module.fail, module.repo = [], {}, repo
+    module.calls, module.fail, module.repo, module.repos = [], {}, repo, {}
+
+    def source(repo_id):
+        return module.repos.get(repo_id, module.repo)
 
     def hf_hub_download(repo_id, filename, revision=None, cache_dir=None, token=None):
         module.calls.append((filename, revision))
         if filename in module.fail:
             raise module.fail[filename]
-        if not (repo / filename).is_file():
+        if not (source(repo_id) / filename).is_file():
             raise _EntryNotFound(f"404 {filename}")
-        out = snapshot / filename
+        out = tmp_path / "cache" / f"models--{repo_id.replace('/', '--')}" / "snapshots" / COMMIT / filename
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes((repo / filename).read_bytes())
+        out.write_bytes((source(repo_id) / filename).read_bytes())
         return str(out)
 
     module.hf_hub_download = hf_hub_download
     module.list_repo_files = lambda repo_id, revision=None, token=None: sorted(
-        str(p.relative_to(repo)) for p in repo.rglob("*") if p.is_file())
+        str(p.relative_to(source(repo_id))) for p in source(repo_id).rglob("*") if p.is_file())
     monkeypatch.setitem(sys.modules, "huggingface_hub", module)
     monkeypatch.setitem(sys.modules, "huggingface_hub.utils", utils)
     return module
@@ -372,27 +375,28 @@ def test_trusted_keys_holds_for_one_load_and_its_voices(publisher, tmp_path):
     assert not publisher.user_file.exists()
 
 
-def _publish(hub, publisher, who=0, pub=True, repo_voice=False):
-    publisher.sign(_model(hub.repo / "m.gguf"), who)
+def _publish(hub, publisher, who=0, pub=True, repo_voice=False, repo_id=None):
+    root = hub.repo if repo_id is None else hub.repos.setdefault(repo_id, hub.repo.parent / repo_id.replace("/", "--"))
+    publisher.sign(_model(root / "m.gguf"), who)
     if repo_voice:
-        publisher.sign(_voice(hub.repo / "voices" / "v.gguf"), who)
+        publisher.sign(_voice(root / "voices" / "v.gguf"), who)
     if pub:
-        (hub.repo / "acme.pub").write_text(publisher.line(who) + "\n")
+        (root / "acme.pub").write_text(publisher.line(who) + "\n")
 
 
 def test_a_third_party_repos_key_is_pinned_on_first_use(publisher, hub, recwarn):
     _publish(hub, publisher, repo_voice=True)
-    with pytest.warns(RuntimeWarning, match=r"trusting key .*publisher-0.* for hf://acme/m/\* on first use"):
+    with pytest.warns(RuntimeWarning, match=r"trusting key .*publisher-0.* for hf://acme/\*, every repo of acme"):
         model = loom.Model.from_pretrained("acme/m")
     assert model.call("infer", {}) == [7.0]
     assert model.voice("v").inputs["voice_kv"] == [3.0]  # a voice from the repo: same origin, same key
     text = publisher.user_file.read_text()
-    assert f"scope=hf://acme/m/*" in text and "pinned on first use from hf://acme/m" in text
+    assert "scope=hf://acme/* " in text and "pinned on first use from hf://acme/m" in text
     recwarn.clear()
     loom.Model.from_pretrained("acme/m")
     assert not [w for w in recwarn if "first use" in str(w.message)]  # the second time is not a first use
-    with pytest.raises(Exception, match="trusted only for hf://acme/m/"):
-        loom.Model.from_file(model.path)  # the pin is for the repo, not for the file wherever it is
+    with pytest.raises(Exception, match=r"trusted only for hf://acme/\*"):
+        loom.Model.from_file(model.path)  # the pin is for the owner's repos, not for the file wherever it is
 
 
 def test_a_repo_whose_key_changed_is_refused_before_the_download(publisher, hub):
@@ -401,11 +405,11 @@ def test_a_repo_whose_key_changed_is_refused_before_the_download(publisher, hub)
         loom.Model.from_pretrained("acme/m")
     _publish(hub, publisher, who=1)  # model and key swapped together, as a takeover would
     hub.calls.clear()
-    with pytest.raises(loom.LoomError, match=rf"now publishes key {publisher.id(1)}.*pinned {publisher.id(0)}"):
+    with pytest.raises(loom.LoomError, match=rf"publishes key {publisher.id(1)}.*pinned {publisher.id(0)} for hf://acme/\*"):
         loom.Model.from_pretrained("acme/m")
     assert ("m.gguf", "main") not in hub.calls
     # A rotation the user confirmed: drop the old pin, and the new key is pinned on its first use.
-    loom.untrust_key(publisher.id(0), scope="hf://acme/m/*")
+    loom.untrust_key(publisher.id(0), scope="hf://acme/*")
     with pytest.warns(RuntimeWarning, match="first use"):
         assert loom.Model.from_pretrained("acme/m").call("infer", {}) == [7.0]
 
@@ -455,7 +459,34 @@ def test_a_key_trusted_already_is_still_pinned_for_the_repo(publisher, hub, recw
     _publish(hub, publisher)
     loom.Model.from_pretrained("acme/m")
     assert not [w for w in recwarn if "first use" in str(w.message)]
-    assert "scope=hf://acme/m/*" in publisher.user_file.read_text()
+    assert "scope=hf://acme/* " in publisher.user_file.read_text()
     _publish(hub, publisher, who=1)
-    with pytest.raises(loom.LoomError, match="now publishes key"):
+    with pytest.raises(loom.LoomError, match="publishes key .* but this machine pinned"):
         loom.Model.from_pretrained("acme/m")
+
+
+def test_one_key_per_hub_owner_across_its_repos(publisher, hub):
+    _publish(hub, publisher)
+    with pytest.warns(RuntimeWarning, match="first use"):
+        loom.Model.from_pretrained("acme/m")
+    # Another acme repo, with no key of its own: the owner's pinned key vouches for it.
+    _publish(hub, publisher, pub=False, repo_id="acme/two")
+    assert loom.Model.from_pretrained("acme/two").call("infer", {}) == [7.0]
+    # Another acme repo with a key of its own: refused before its download, whatever it signed.
+    _publish(hub, publisher, who=1, repo_id="acme/three")
+    hub.calls.clear()
+    with pytest.raises(loom.LoomError, match=rf"publishes key {publisher.id(1)}.*every repo of acme"):
+        loom.Model.from_pretrained("acme/three")
+    assert ("m.gguf", "main") not in hub.calls
+    # Another OWNER is another domain: its own key, pinned on its own first use.
+    _publish(hub, publisher, who=1, repo_id="other/three")
+    with pytest.warns(RuntimeWarning, match=r"for hf://other/\*"):
+        assert loom.Model.from_pretrained("other/three").call("infer", {}) == [7.0]
+
+
+def test_a_repo_publishing_two_keys_is_refused(publisher, hub):
+    _publish(hub, publisher)
+    (hub.repo / "second.pub").write_text(publisher.line(1) + "\n")
+    with pytest.raises(loom.LoomError, match="publishes 2 keys"):
+        loom.Model.from_pretrained("acme/m")
+    assert not publisher.user_file.exists()

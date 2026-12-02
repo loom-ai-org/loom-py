@@ -156,18 +156,23 @@ def _trusted_for(key_id: str, origin: str) -> bool:
 
 
 def pin_repo_keys(hub, repo_id: str, revision: str, cache_dir, token) -> None:
-    """Trust on first use, then pinning, for a third-party Hub repo's own key (ADR-149).
+    """Trust on first use, then pinning, for a third-party Hub owner's key (loom.cpp ADR-149).
+
+    **One key per Hub owner.** The first repo of `acme` a model is downloaded from has its `*.pub` trusted for
+    `hf://acme/*`, every repo of that user or org; from then on every acme repo must be signed by that key, and
+    one publishing a different key is refused. A repo publishing more than one key is refused outright: which of
+    them speaks for the owner is not something to guess. So one hijacked repo cannot bring in a key of its own.
 
     A repo's `*.pub` is not evidence of who published it: whoever controls the repo can sign a harmful file and
-    put their own key beside it. What pinning gives is that a key which later CHANGES is refused, so a repo taken
-    over after you started using it cannot swap model and key together. The first time is trusted on the repo's
-    word, with a warning that says so.
+    put their own key beside it. What pinning gives is that a key which later CHANGES is refused. The first time
+    is trusted on the repo's word, with a warning that says so.
 
-    Called before the model is downloaded, so a changed key is refused before gigabytes are fetched.
+    Called before the model is downloaded, so a refused key costs no download.
     """
-    if repo_id.split("/", 1)[0].lower() == OFFICIAL_ORG:
+    owner = repo_id.split("/", 1)[0]
+    if owner.lower() == OFFICIAL_ORG:
         return  # signed by the built-in key, and by nothing a repo could publish
-    scope = f"hf://{repo_id}/*"
+    scope = f"hf://{owner}/*"
     try:
         listing = hub.list_repo_files(repo_id, revision=revision, token=token)
     except Exception as e:  # offline, say: the pinned key, if any, still applies
@@ -182,39 +187,45 @@ def pin_repo_keys(hub, repo_id: str, revision: str, cache_dir, token) -> None:
         for line in key_lines(path):
             repo_keys[_parse(line)["id"]] = (_parse(line), line)
     if not repo_keys:
-        return  # nothing to pin; the engine refuses an unknown signer under require and says what to do
+        return  # nothing to pin; the pinned key, if any, still applies, and the engine refuses an unknown signer
+    if len(repo_keys) > 1:
+        raise _loom.LoomError(
+            f"{repo_id} publishes {len(repo_keys)} keys ({', '.join(sorted(repo_keys))}) in {', '.join(pubs)}, and a "
+            f"Hub owner signs with one (loom.cpp ADR-149), so nothing was downloaded. If you know which is "
+            f"{owner}'s, trust it yourself: `python -m loom trust add <key> --scope '{scope}'`, or pass "
+            f"trusted_keys= for this load.")
+    [(key_id, (parsed, line))] = repo_keys.items()
     # From the user's file, not the merged list: the engine drops a key's scopes when it is also listed unscoped,
-    # and a pin is only ever written there.
+    # and a pin is only ever written there. A key the user added by hand for the same scope counts as one.
     try:
         user_entries = _entries(_user_file())
     except RuntimeError:
         user_entries = []
     pinned = {e["id"] for _, e in user_entries if e and scope in e["scopes"]}
     if pinned:
-        changed = sorted(set(repo_keys) - pinned)
-        if changed:
+        if key_id not in pinned:
             raise _loom.LoomError(
-                f"{repo_id} now publishes key {', '.join(changed)}, but this machine pinned "
-                f"{', '.join(sorted(pinned))} for it the first time it was used (loom.cpp ADR-149). A repo whose key "
-                f"changes may have been taken over, so nothing was downloaded. If its publisher did replace its key, "
-                f"and you have confirmed that with them, stop trusting the old one with `python -m loom trust remove "
-                f"<id> --scope {scope}` (or loom.untrust_key) and load again.")
+                f"{repo_id} publishes key {key_id}, but this machine pinned {', '.join(sorted(pinned))} for "
+                f"{scope}, every repo of {owner}, the first time one was used (loom.cpp ADR-149). A repo whose key "
+                f"differs may have been taken over, so nothing was downloaded. If {owner} did replace its key, and "
+                f"you have confirmed that with them, stop trusting the old one with `python -m loom trust remove "
+                f"<id> --scope '{scope}'` (or loom.untrust_key) and load again.")
         return
-    # Pinned even when the user already trusts a key some other way (unscoped, say): the pin is what makes a
-    # later swap of the repo's key visible. The warning is only for a key nothing vouched for before.
-    unvouched = {kid: v for kid, v in repo_keys.items() if not _trusted_for(kid, f"hf://{repo_id}/")}
+    # Pinned even when the user already trusts the key some other way (unscoped, say): the pin is what makes a
+    # later swap visible. The warning is only for a key nothing vouched for before.
+    unvouched = not _trusted_for(key_id, f"hf://{repo_id}/")
     try:
         path = _user_file()
     except RuntimeError as e:
         if unvouched:
             warnings.warn(f"{repo_id} publishes a key, but it cannot be pinned: {e}", RuntimeWarning, stacklevel=3)
         return
-    today = datetime.date.today().isoformat()
-    for kid, (parsed, line) in sorted(repo_keys.items()):
-        trust_key(line, scope=scope, comment=f"pinned on first use from hf://{repo_id}, {today}")
+    trust_key(line, scope=scope,
+              comment=f"pinned on first use from hf://{repo_id}, {datetime.date.today().isoformat()}")
     if unvouched:
-        names = ", ".join(f"{kid} ({parsed['name'] or 'unnamed'})" for kid, (parsed, _) in sorted(unvouched.items()))
         warnings.warn(
-            f"trusting key {names} for {scope} on first use: it came from the repo itself, so it says the files "
-            f"are the ones its owner signed, not who the owner is. Pinned in {path}: a later change of key is "
-            f"refused (loom.cpp ADR-149).", RuntimeWarning, stacklevel=3)
+            f"trusting key {key_id} ({parsed['name'] or 'unnamed'}) for {scope}, every repo of {owner}, on first "
+            f"use: it came from {repo_id} itself, so it says the files are the ones its owner signed, not who the "
+            f"owner is. Check it against a key {owner} publishes elsewhere (its website, its model card). Pinned in "
+            f"{path}: every {owner} repo must now be signed by it, and a different key is refused (loom.cpp "
+            f"ADR-149).", RuntimeWarning, stacklevel=3)
