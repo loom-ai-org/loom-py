@@ -95,7 +95,7 @@ def _fetch_signature(hub, path: Path, repo_id, filename, revision, cache_dir, to
         ))
     except LocalEntryNotFoundError as e:  # a subclass of EntryNotFoundError: test it first
         warnings.warn(f"could not fetch {name} from {repo_id} to check {filename} ({e}); whether the file "
-                      f"loads without it is LOOM_VERIFY's decision", RuntimeWarning, stacklevel=3)
+                      f"loads without it is the engine's policy's (LOOM_VERIFY, or verify=)", RuntimeWarning, stacklevel=3)
         return
     except EntryNotFoundError:
         return  # the repo publishes no signature for this file

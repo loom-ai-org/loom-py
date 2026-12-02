@@ -101,7 +101,24 @@ def _register_backend_paths() -> None:
 _register_backend_paths()
 
 
-def contract_of(path: str | Path) -> dict:
+_POLICIES = ("off", "warn", "require")
+
+
+def _verify_policy(verify: "bool | str | None") -> str:
+    """`verify=` as the engine's policy word (loom.cpp ADR-148): `""` leaves it to `LOOM_VERIFY`."""
+    if verify is None:
+        return ""
+    if verify is True:
+        return "require"
+    if verify is False:
+        return "off"
+    if isinstance(verify, str) and verify in _POLICIES:
+        return verify
+    # A misspelt policy must not quietly become a weaker one, as the engine says of LOOM_VERIFY.
+    raise ValueError(f"verify={verify!r}: it is None (LOOM_VERIFY decides), True, False, or one of {_POLICIES}")
+
+
+def contract_of(path: str | Path, verify: "bool | str | None" = None) -> dict:
     """What a loom GGUF declares itself to be, read from the file's metadata alone.
 
     The same dict as :attr:`Model.contract`, and the same code builds it -- but without loading the
@@ -116,11 +133,13 @@ def contract_of(path: str | Path) -> dict:
             model = loom.Model.from_file(path)
 
     Everything metadata-shaped is there; nothing that needs a weight is, because no weight was read.
+    The file's signature is checked first, as for a load; `verify` is :meth:`Model.from_file`'s.
     """
+    policy = _verify_policy(verify)
     resolved = Path(path).expanduser()
     if not resolved.is_file():
         raise FileNotFoundError(f"no such model file: {resolved}")
-    return _loom.contract_of(str(resolved))
+    return _loom.contract_of(str(resolved), policy)
 
 
 
@@ -184,7 +203,8 @@ class Model:
     # -- construction --------------------------------------------------------------------------
 
     @classmethod
-    def from_file(cls, path: str | os.PathLike, device: str = "") -> "Model":
+    def from_file(cls, path: str | os.PathLike, device: str = "",
+                  verify: "bool | str | None" = None) -> "Model":
         """Load a GGUF from disk.
 
         `device` says where it runs: `""` (the default) defers to `$LOOM_DEVICE` and then to
@@ -202,11 +222,25 @@ class Model:
         The default also skips a device whose free memory cannot hold the weights -- a second large
         model on an iGPU, say -- and warns with the numbers when it does. A device you NAME is never
         skipped: if the weights do not fit there, this raises before allocating anything.
+
+        `verify` is who-published-it checking for this load (loom.cpp ADR-148). The engine checks the
+        file against `<file>.sig` beside it before reading it, and by default loads only files signed
+        by a key you trust:
+
+        * `None` (the default): `LOOM_VERIFY` decides, and its default is `"require"`.
+        * `False`: no check, for a file you trust -- your own export, say. The same as `"off"`.
+        * `True`: only a file signed by a trusted key, whatever `LOOM_VERIFY` says. The same as `"require"`.
+        * `"warn"`: an unsigned file, or one by a key you do not trust, loads with a warning; a file that
+          does not match its signature is still refused.
+
+        It holds for this load and the voice files this model loads, and nothing else: another load, on
+        this thread or another, still gets `LOOM_VERIFY`.
         """
+        policy = _verify_policy(verify)
         resolved = Path(path).expanduser()
         if not resolved.is_file():
             raise FileNotFoundError(f"no such model file: {resolved}")
-        handle = _loom.Model(str(resolved), device)
+        handle = _loom.Model(str(resolved), device, policy)
         # A warning rather than silence: the caller asked for the best device and got a slower one.
         note = handle.device_selection_note()
         if note:
@@ -222,6 +256,7 @@ class Model:
         cache_dir: str | os.PathLike | None = None,
         token: str | None = None,
         device: str = "",
+        verify: "bool | str | None" = None,
     ) -> "Model":
         """Download a GGUF from a HuggingFace repo and load it.
 
@@ -229,10 +264,12 @@ class Model:
         single-model repo has; when it holds several, the error lists them rather than guessing, since
         picking one for you is how somebody ends up benchmarking a quantisation they did not choose.
 
-        `device` is passed through to :meth:`from_file`.
+        `device` and `verify` are passed through to :meth:`from_file`. The file's signature is
+        downloaded with it either way.
         """
+        _verify_policy(verify)  # a bad value fails before the download, not after it
         model = cls.from_file(download(repo_id, filename=filename, revision=revision,
-                                       cache_dir=cache_dir, token=token), device=device)
+                                       cache_dir=cache_dir, token=token), device=device, verify=verify)
         model._hub = dict(repo_id=repo_id, revision=revision, cache_dir=cache_dir, token=token)
         return model
 
@@ -333,6 +370,8 @@ class Model:
         :meth:`from_pretrained` -- in its repo, downloaded to the same place. The engine refuses a file
         made for other weights: a voice is the model's own state after hearing the speaker, and it only
         fits the weights that produced it.
+
+        Its signature is checked under the `verify` the model was loaded with.
         """
         if isinstance(voice, Voice):
             return voice

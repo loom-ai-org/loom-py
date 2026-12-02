@@ -135,6 +135,74 @@ def test_a_misspelt_policy_is_an_error_not_a_weaker_one(signer, tmp_path, monkey
         loom.Model.from_file(path)
 
 
+# -- verify=: the policy for one load ----------------------------------------------------------------
+
+
+def test_verify_false_loads_an_unsigned_file_under_require(signer, tmp_path):
+    path = _model(tmp_path / "m.gguf")
+    assert loom.Model.from_file(path, verify=False).call("infer", {}) == [7.0]
+    assert loom.contract_of(path, verify=False) is not None
+    # For that load only: the next one is LOOM_VERIFY's again.
+    with pytest.raises(Exception, match="has no signature"):
+        loom.Model.from_file(path)
+    with pytest.raises(Exception, match="has no signature"):
+        loom.contract_of(path)
+
+
+def test_verify_false_skips_even_a_broken_signature(signer, tmp_path):
+    path = _model(tmp_path / "m.gguf")
+    signer(path)
+    with open(path, "ab") as f:
+        f.write(b"\0")
+    for off in (False, "off"):  # no check at all, not warn: warn refuses this file
+        assert loom.Model.from_file(path, verify=off).call("infer", {}) == [7.0]
+
+
+def test_verify_warn_loads_unsigned_but_refuses_a_changed_file(signer, tmp_path):
+    unsigned = _model(tmp_path / "u.gguf")
+    assert loom.Model.from_file(unsigned, verify="warn").call("infer", {}) == [7.0]
+    changed = _model(tmp_path / "c.gguf")
+    signer(changed)
+    with open(changed, "ab") as f:
+        f.write(b"\0")
+    with pytest.raises(Exception, match="fails its signature check"):
+        loom.Model.from_file(changed, verify="warn")
+
+
+def test_verify_true_requires_a_signature_whatever_loom_verify_says(signer, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOOM_VERIFY", "off")
+    path = _model(tmp_path / "m.gguf")
+    with pytest.raises(Exception, match=r"has no signature.*the loader's policy \(require\)"):
+        loom.Model.from_file(path, verify=True)
+    signer(path)
+    assert loom.Model.from_file(path, verify=True).call("infer", {}) == [7.0]
+
+
+def test_a_models_voices_are_checked_under_its_verify(signer, tmp_path):
+    model = loom.Model.from_file(_model(tmp_path / "m.gguf"), verify=False)
+    assert model.voice(_voice(tmp_path / "voices" / "v.gguf")).inputs["voice_kv"] == [3.0]
+    signer(path := _model(tmp_path / "s.gguf"))
+    strict = loom.Model.from_file(path)
+    with pytest.raises(Exception, match="has no signature"):
+        strict.voice(tmp_path / "voices" / "v.gguf")
+
+
+@pytest.mark.parametrize("bad", ["reqiure", "Off", 0, 1])
+def test_a_misspelt_verify_is_an_error_not_a_weaker_check(tmp_path, bad):
+    path = _model(tmp_path / "m.gguf")
+    with pytest.raises(ValueError, match="verify="):
+        loom.Model.from_file(path, verify=bad)
+    with pytest.raises(ValueError, match="verify="):
+        loom.contract_of(path, verify=bad)
+
+
+def test_from_pretrained_passes_verify_through(hub, monkeypatch):
+    _model(hub.repo / "m.gguf")
+    monkeypatch.setenv("LOOM_VERIFY", "require")
+    monkeypatch.setenv("LOOM_TRUSTED_KEYS", "")
+    assert loom.Model.from_pretrained("org/m", verify=False).call("infer", {}) == [7.0]
+
+
 # -- fetching the signature from the Hub -------------------------------------------------------------
 
 
