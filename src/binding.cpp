@@ -464,24 +464,15 @@ private:
     loom::audio::CodecStream stream_;
 };
 
-// `verify=` (loom.cpp ADR-148): "" leaves the policy to LOOM_VERIFY, else this one holds for the loads made while
-// it lives. The engine's override is per thread, so a load another Python thread makes meanwhile keeps its own.
-class LoadPolicy {
-public:
-    explicit LoadPolicy(const std::string& verify) {
-        if (!verify.empty()) scope_.emplace(loom::trust::parse_policy(verify, "verify"));
-    }
-
-private:
-    std::optional<loom::trust::ScopedPolicy> scope_;
-};
+// `verify=` (loom.cpp ADR-148) as the engine's argument: "" leaves the policy to LOOM_VERIFY, else it is this
+// load's. An argument and not LOOM_VERIFY, which is process-wide: a load another Python thread makes meanwhile
+// keeps its own policy.
+std::optional<loom::trust::Policy> load_policy(const std::string& verify) {
+    if (verify.empty()) return std::nullopt;
+    return loom::trust::parse_policy(verify, "verify");
+}
 
 class Model {
-    static size_t weight_bytes_of(const std::string& path, const std::string& verify) {
-        const LoadPolicy policy(verify);
-        return loom::GgufModel::load_metadata(path)->weight_bytes();
-    }
-
 public:
     // `device` is a loom device spec -- "" (which defers to $LOOM_DEVICE, then autodetection), "auto",
     // "cpu", "gpu", or a device name like "Vulkan0". The default is empty rather than "cpu" so that a
@@ -492,13 +483,10 @@ public:
         // With the weights' size, so that "auto" passes over a device that cannot hold them -- one
         // that has run out does not say so at allocation, and the run dies later as ErrorDeviceLost.
         : device_(std::make_unique<loom::Device>(
-              loom::Device::open(device, weight_bytes_of(path, verify)))),
+              loom::Device::open(device, loom::GgufModel::load_metadata(path, load_policy(verify))->weight_bytes()))),
           verify_(verify) {
         const loom::Backends backends = device_->backends();
-        {
-            const LoadPolicy policy(verify);
-            model_ = loom::GgufModel::load(path, backends);
-        }
+        model_ = loom::GgufModel::load(path, backends, load_policy(verify));
         if (model_ == nullptr) throw std::runtime_error("could not load a loom GGUF from " + path);
 
         bridge_ = std::make_unique<loom::LoomLuaBridge>(backends);
@@ -575,8 +563,7 @@ public:
     // Under the policy the model itself was loaded with: a voice is a file from the same publisher, and
     // `verify=False` on the model is the caller saying they trust what goes with it.
     py::dict load_voice(const std::string& path) const {
-        const LoadPolicy policy(verify_);
-        const loom::VoiceFile voice = loom::load_voice(*model_, path);
+        const loom::VoiceFile voice = loom::load_voice(*model_, path, load_policy(verify_));
         py::dict inputs;
         for (const auto& [name, values] : voice.inputs) inputs[py::str(name)] = py::cast(values);
         py::dict out;
@@ -1092,8 +1079,7 @@ PYBIND11_MODULE(_loom, m) {
     // FileNotFoundError naming the path is a better answer than a LoadError from the parser, and
     // `test_a_missing_file_says_so_before_the_engine_sees_it` pins that for the other door.
     m.def("contract_of", [](const std::string& path, const std::string& verify) {
-        const LoadPolicy policy(verify);
-        return Model::contract_dict(*loom::GgufModel::load_metadata(path));
+        return Model::contract_dict(*loom::GgufModel::load_metadata(path, load_policy(verify)));
     }, py::arg("path"), py::arg("verify") = std::string{},
        "What a loom GGUF declares itself to be -- the same dict as `Model.contract`, read from the "
        "file's metadata without loading its weights.");
