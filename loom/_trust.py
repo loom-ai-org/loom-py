@@ -45,7 +45,7 @@ def key_lines(spec: "KeySpec | Iterable[KeySpec]") -> list[str]:
             path = Path(one).expanduser()
             if not path.is_file():
                 raise ValueError(f"{one!r} is neither a key line ('ed25519 <base64 key> [name]') nor a key file")
-            found = [ln.split("#", 1)[0].strip() for ln in path.read_text().splitlines()]
+            found = [ln.split("#", 1)[0].strip() for ln in path.read_text(encoding="utf-8").splitlines()]
             found = [ln for ln in found if ln]
             if not found:
                 raise ValueError(f"{path} holds no key")
@@ -74,7 +74,7 @@ def _entries(path: Path) -> list[tuple[str, dict | None]]:
     if not path.is_file():
         return []
     out = []
-    for raw in path.read_text().splitlines():
+    for raw in path.read_text(encoding="utf-8").splitlines():
         body = raw.split("#", 1)[0].strip()
         out.append((raw, _parse(body) if body else None))
     return out
@@ -116,11 +116,11 @@ def trust_key(key: KeySpec, scope: "str | Sequence[str] | None" = None, comment:
         if existing and existing["id"] == parsed["id"] and sorted(existing["scopes"]) == sorted(scopes):
             return parsed["id"]
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = path.read_text() if path.is_file() else ""
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
     if text and not text.endswith("\n"):
         text += "\n"
     line = _line_for(parsed, lines[0], scopes) + (f"  # {comment}" if comment else "")
-    path.write_text(text + line + "\n")
+    path.write_text(text + line + "\n", encoding="utf-8")
     return parsed["id"]
 
 
@@ -136,7 +136,7 @@ def untrust_key(key_id: str, scope: str | None = None) -> int:
             continue
         kept.append(raw)
     if removed:
-        path.write_text("".join(line + "\n" for line in kept))
+        path.write_text("".join(line + "\n" for line in kept), encoding="utf-8")
         return removed
     elsewhere = [k["source"] for k in trusted_keys() if k["id"] == key_id]
     if elsewhere:

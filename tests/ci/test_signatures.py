@@ -60,6 +60,12 @@ def _voice(path):
     return path
 
 
+def _user_config(monkeypatch, directory):
+    """Where the engine looks for the user's keys file: `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` elsewhere."""
+    for name in ("XDG_CONFIG_HOME", "APPDATA"):
+        monkeypatch.setenv(name, str(directory))
+
+
 # -- the engine's check, through loom-py -------------------------------------------------------------
 
 
@@ -79,7 +85,7 @@ def signer(tmp_path, monkeypatch):
     keys = tmp_path / "trusted_keys"
     keys.write_text(f"ed25519 {base64.b64encode(loom_sign.raw_public(secret.public_key())).decode()} test\n")
     monkeypatch.setenv("LOOM_TRUSTED_KEYS", str(keys))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-config"))
+    _user_config(monkeypatch, tmp_path / "no-config")
     monkeypatch.setenv("LOOM_VERIFY_CACHE", "off")
     monkeypatch.setenv("LOOM_VERIFY", "require")
     return lambda path: loom_sign.write_signature(path, loom_sign.signature_for(path, secret))
@@ -243,7 +249,7 @@ def hub(tmp_path, monkeypatch):
 
     module.hf_hub_download = hf_hub_download
     module.list_repo_files = lambda repo_id, revision=None, token=None: sorted(
-        str(p.relative_to(source(repo_id))) for p in source(repo_id).rglob("*") if p.is_file())
+        p.relative_to(source(repo_id)).as_posix() for p in source(repo_id).rglob("*") if p.is_file())
     monkeypatch.setitem(sys.modules, "huggingface_hub", module)
     monkeypatch.setitem(sys.modules, "huggingface_hub.utils", utils)
     return module
@@ -307,7 +313,7 @@ def publisher(tmp_path, monkeypatch):
 
     secrets = [Ed25519PrivateKey.from_private_bytes(bytes([who + 1]) * 32) for who in (0, 1)]
     monkeypatch.setenv("LOOM_TRUSTED_KEYS", "")
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    _user_config(monkeypatch, tmp_path / "config")
     monkeypatch.setenv("LOOM_VERIFY_CACHE", "off")
     monkeypatch.setenv("LOOM_VERIFY", "require")
     ns = types.SimpleNamespace()
@@ -355,6 +361,25 @@ def test_a_scoped_key_vouches_only_for_its_own_origins(publisher, tmp_path):
     assert loom.Model.from_file(mine).call("infer", {}) == [7.0]
     with pytest.raises(Exception, match=r"trusted only for .*/acme/\*"):
         loom.Model.from_file(other)
+
+
+def test_every_path_may_hold_characters_outside_the_code_page(publisher, tmp_path, monkeypatch):
+    # `C:\Users\José` holds the Hub cache and the keys file. On Windows a path opened as a narrow string is read
+    # in the system's code page; no one code page has both of these names.
+    home = tmp_path / "José 日本"
+    _user_config(monkeypatch, home / "config")
+    path = _model(home / "m.gguf")
+    voice = _voice(home / "voices" / "v.gguf")
+    with pytest.raises(Exception, match="has no signature"):
+        loom.Model.from_file(path)
+    publisher.sign(path)
+    publisher.sign(voice)
+    loom.trust_key(publisher.line(), scope=f"{tmp_path.as_posix()}/José*")
+    [key] = [k for k in loom.trusted_keys() if k["id"] == publisher.id()]
+    assert key["source"] == f"{home / 'config' / 'loom' / 'trusted_keys'}:1"
+    model = loom.Model.from_file(path)
+    assert model.call("infer", {}) == [7.0]
+    assert model.voice(voice).inputs["voice_kv"] == [3.0]
 
 
 def test_trusted_keys_holds_for_one_load_and_its_voices(publisher, tmp_path):
