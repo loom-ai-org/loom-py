@@ -277,7 +277,23 @@ load in the process:
 * `LOOM_VERIFY=off`, or `verify=False`: no check.
 
 The engine reads the variable at every load. Trusted keys are the ones built in, the files
-`LOOM_TRUSTED_KEYS` names, and `~/.config/loom/trusted_keys`. A machine hashes each file once and
+`LOOM_TRUSTED_KEYS` names, and `~/.config/loom/trusted_keys`.
+
+**Models from other publishers.** loom-ai-org's models are signed by a key built into the engine. For
+anyone else's, trust the publisher's key, limited to their models with a scope:
+
+```python
+loom.trust_key("acme.pub", scope="hf://acme/*")      # or: python -m loom trust add acme.pub --scope 'hf://acme/*'
+loom.trusted_keys()                                  # or: python -m loom trust list
+loom.untrust_key("0a745d8850e611a4")                 # or: python -m loom trust remove 0a745d8850e611a4
+loom.Model.from_file("model.gguf", trusted_keys="acme.pub")   # for this load only
+```
+
+If you have not, `from_pretrained` from a repo outside loom-ai-org trusts the repo's own `*.pub` the
+first time, with a warning, and pins it for that repo. A key from the repo shows the files are the ones
+its owner signed, not who the owner is; what the pin adds is that a later change of key is refused
+before anything is downloaded, since a repo whose key changes may have been taken over. Passing
+`trusted_keys=` skips this. A machine hashes each file once and
 remembers it, so only the first load pays for the check. Signing your own files, and the details:
 [loom.cpp's README](https://github.com/loom-ai-org/loom.cpp#signed-model-files).
 

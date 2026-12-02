@@ -464,12 +464,26 @@ private:
     loom::audio::CodecStream stream_;
 };
 
-// `verify=` (loom.cpp ADR-148) as the engine's argument: "" leaves the policy to LOOM_VERIFY, else it is this
-// load's. An argument and not LOOM_VERIFY, which is process-wide: a load another Python thread makes meanwhile
-// keeps its own policy.
-std::optional<loom::trust::Policy> load_policy(const std::string& verify) {
-    if (verify.empty()) return std::nullopt;
-    return loom::trust::parse_policy(verify, "verify");
+// `verify=` and `trusted_keys=` (loom.cpp ADR-148, ADR-149) as the engine's per-load argument: "" leaves the
+// policy to LOOM_VERIFY, `keys` are trusted for this load besides the configured ones, and `origin` is where the
+// file came from (`hf://org/repo/file`), which a scoped key must match; "" is the file's own path. Arguments and
+// not environment variables, which are process-wide: a load another Python thread makes meanwhile keeps its own.
+loom::trust::Options load_options(const std::string& verify, const std::vector<std::string>& keys,
+                                  const std::string& origin) {
+    loom::trust::Options options;
+    if (!verify.empty()) options.verify = loom::trust::parse_policy(verify, "verify");
+    options.keys = keys;
+    options.origin = origin;
+    return options;
+}
+
+py::dict key_dict(const loom::trust::TrustedKey& k) {
+    py::dict d;
+    d["id"] = k.id;
+    d["name"] = k.name;
+    d["scopes"] = k.scopes;
+    d["source"] = k.source;
+    return d;
 }
 
 class Model {
@@ -479,14 +493,17 @@ public:
     // wheel built with a GPU backend uses it without every caller having to ask, while a wheel built
     // without one resolves to exactly the CPU it always did.
     explicit Model(const std::string& path, const std::string& device = std::string{},
-                   const std::string& verify = std::string{})
+                   const std::string& verify = std::string{}, const std::vector<std::string>& keys = {},
+                   const std::string& origin = std::string{})
         // With the weights' size, so that "auto" passes over a device that cannot hold them -- one
         // that has run out does not say so at allocation, and the run dies later as ErrorDeviceLost.
         : device_(std::make_unique<loom::Device>(
-              loom::Device::open(device, loom::GgufModel::load_metadata(path, load_policy(verify))->weight_bytes()))),
-          verify_(verify) {
+              loom::Device::open(device, loom::GgufModel::load_metadata(path, load_options(verify, keys, origin))
+                                             ->weight_bytes()))),
+          verify_(verify),
+          keys_(keys) {
         const loom::Backends backends = device_->backends();
-        model_ = loom::GgufModel::load(path, backends, load_policy(verify));
+        model_ = loom::GgufModel::load(path, backends, load_options(verify, keys, origin));
         if (model_ == nullptr) throw std::runtime_error("could not load a loom GGUF from " + path);
 
         bridge_ = std::make_unique<loom::LoomLuaBridge>(backends);
@@ -560,10 +577,10 @@ public:
     // by name, and the engine refuses one made for other weights. The check and the format live in the
     // engine so this binding and `loom_cli --voice` cannot disagree about either.
     bool takes_voice_files() const { return model_->has_kv("loom.voice.compat"); }
-    // Under the policy the model itself was loaded with: a voice is a file from the same publisher, and
-    // `verify=False` on the model is the caller saying they trust what goes with it.
-    py::dict load_voice(const std::string& path) const {
-        const loom::VoiceFile voice = loom::load_voice(*model_, path, load_policy(verify_));
+    // Under the policy and keys the model itself was loaded with: a voice is a file from the same publisher,
+    // and `verify=False` on the model is the caller saying they trust what goes with it. Its origin is its own.
+    py::dict load_voice(const std::string& path, const std::string& origin) const {
+        const loom::VoiceFile voice = loom::load_voice(*model_, path, load_options(verify_, keys_, origin));
         py::dict inputs;
         for (const auto& [name, values] : voice.inputs) inputs[py::str(name)] = py::cast(values);
         py::dict out;
@@ -982,7 +999,8 @@ private:
     // buffer, the caches and every graph the bridge builds. Held by pointer only because loom::Device
     // has no default constructor and this member is initialized in the constructor's body order.
     std::unique_ptr<loom::Device> device_;
-    std::string verify_;  // the `verify=` it was loaded with, for its voice files
+    std::string verify_;             // the `verify=` it was loaded with, for its voice files
+    std::vector<std::string> keys_;  // and the `trusted_keys=`
     std::unique_ptr<loom::GgufModel> model_;
     // Declared before `bridge_`: the bridge holds non-owning pointers into these for its whole life,
     // so they must be destroyed after it. `loom::ModuleCaches` is one object rather than three so
@@ -1078,11 +1096,25 @@ PYBIND11_MODULE(_loom, m) {
     // The missing-file check stays in `loom/__init__.py`, where `Model.from_file`'s already is: a
     // FileNotFoundError naming the path is a better answer than a LoadError from the parser, and
     // `test_a_missing_file_says_so_before_the_engine_sees_it` pins that for the other door.
-    m.def("contract_of", [](const std::string& path, const std::string& verify) {
-        return Model::contract_dict(*loom::GgufModel::load_metadata(path, load_policy(verify)));
-    }, py::arg("path"), py::arg("verify") = std::string{},
+    m.def("contract_of", [](const std::string& path, const std::string& verify, const std::vector<std::string>& keys,
+                            const std::string& origin) {
+        return Model::contract_dict(*loom::GgufModel::load_metadata(path, load_options(verify, keys, origin)));
+    }, py::arg("path"), py::arg("verify") = std::string{}, py::arg("keys") = std::vector<std::string>{},
+       py::arg("origin") = std::string{},
        "What a loom GGUF declares itself to be -- the same dict as `Model.contract`, read from the "
        "file's metadata without loading its weights.");
+
+    // The engine's trusted keys (loom.cpp ADR-148, ADR-149), for loom/_trust.py: listing them, and reading and
+    // writing the user's file with the engine's own rules, so the two cannot disagree about what a line means.
+    m.def("trusted_keys", [] {
+        py::list out;
+        for (const auto& k : loom::trust::trusted_keys()) out.append(key_dict(k));
+        return out;
+    }, "Every trusted key: id, name, scopes (empty: any origin) and source.");
+    m.def("parse_key_line", [](const std::string& line) { return key_dict(loom::trust::parse_key_line(line, "key")); },
+          py::arg("line"), "One trusted-keys line, as the engine reads it; raises LoomError for one that is not a key.");
+    m.def("user_keys_file", &loom::trust::user_keys_file, "The user's trusted-keys file; '' where there is none.");
+    m.def("scope_matches", &loom::trust::scope_matches, py::arg("pattern"), py::arg("origin"));
 
     // What actually got loaded. The point of exposing it is that a wheel's accelerator is now an
     // install-time question: `loom.devices()` is how a caller checks whether `loom-py-rt-vulkan` did
@@ -1154,15 +1186,17 @@ PYBIND11_MODULE(_loom, m) {
         .def("state_bytes", &FrameStream::state_bytes);
 
     py::class_<Model>(m, "Model")
-        .def(py::init<const std::string&, const std::string&, const std::string&>(), py::arg("path"),
-              py::arg("device") = std::string{}, py::arg("verify") = std::string{})
+        .def(py::init<const std::string&, const std::string&, const std::string&, const std::vector<std::string>&,
+                      const std::string&>(),
+             py::arg("path"), py::arg("device") = std::string{}, py::arg("verify") = std::string{},
+             py::arg("keys") = std::vector<std::string>{}, py::arg("origin") = std::string{})
         .def("device_name", &Model::device_name)
         .def("device_description", &Model::device_description)
         .def("device_selection_note", &Model::device_selection_note)
         .def("topologies", &Model::topologies)
         .def("architecture", &Model::architecture)
         .def("takes_voice_files", &Model::takes_voice_files)
-        .def("load_voice", &Model::load_voice, py::arg("path"))
+        .def("load_voice", &Model::load_voice, py::arg("path"), py::arg("origin") = std::string{})
         .def("has_driver", &Model::has_driver)
         .def("driver_source", &Model::driver_source)
         .def("hparam_u32", &Model::hparam_u32, py::arg("key"))

@@ -43,7 +43,17 @@ def download(
     eventually reports numbers for a quantisation they did not choose and cannot tell they got.
     """
     hub = _require_hub()
+    filename = resolve_filename(hub, repo_id, filename, revision, token)
+    path = Path(hub.hf_hub_download(
+        repo_id=repo_id, filename=filename, revision=revision,
+        cache_dir=str(cache_dir) if cache_dir else None, token=token,
+    ))
+    _fetch_signature(hub, path, repo_id, filename, revision, cache_dir, token)
+    return path
 
+
+def resolve_filename(hub, repo_id: str, filename: str | None, revision: str, token: str | None) -> str:
+    """`filename`, or the repo's one top-level GGUF when it is None (see `download`)."""
     if filename is None:
         listing = hub.list_repo_files(repo_id, revision=revision, token=token)
         # Top-level files only: a repo's MODEL sits at its root, and a subdirectory holds what goes with
@@ -59,13 +69,7 @@ def download(
                 f"`filename=`:\n  {listed}"
             )
         filename = candidates[0]
-
-    path = Path(hub.hf_hub_download(
-        repo_id=repo_id, filename=filename, revision=revision,
-        cache_dir=str(cache_dir) if cache_dir else None, token=token,
-    ))
-    _fetch_signature(hub, path, repo_id, filename, revision, cache_dir, token)
-    return path
+    return filename
 
 
 def _fetch_signature(hub, path: Path, repo_id, filename, revision, cache_dir, token) -> None:
