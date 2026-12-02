@@ -147,6 +147,13 @@ set(CMAKE_INSTALL_RPATH "${LOOM_LOADER_RELATIVE}")
 set(CMAKE_BUILD_RPATH "${LOOM_LOADER_RELATIVE}")
 set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
 
+# MSVC 14.40 made std::mutex's constructor constexpr, and a lock of such a mutex crashes in an older
+# msvcp140.dll. Which msvcp140.dll this package gets is the user's PC's to say (loom/__init__.py prefers the
+# installed one), so use the constructor that works with every version. BackendPackage.cmake does the same.
+if(MSVC)
+    add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+endif()
+
 add_subdirectory(vendor/loom.cpp EXCLUDE_FROM_ALL)
 
 # No soname version suffix on the ggml libraries, which is not a cosmetic choice: they are built with
@@ -236,6 +243,26 @@ install(DIRECTORY ${LOOM_RUNTIME_DIR}/
         PATTERN "*.dylib"
         PATTERN "*.dll"
 )
+
+# THE C++ RUNTIME, WHICH A CLEAN WINDOWS DOES NOT HAVE. Every DLL here imports `msvcp140.dll`. It comes with
+# the Visual C++ Redistributable, which many programs install and Windows and python.org's Python do not
+# (Python ships `vcruntime140.dll` alone). Without it `import loom` is "DLL load failed".
+#
+# In a directory of its own, NOT beside `_loom.pyd`: there it would be loaded ahead of a newer installed
+# copy, and the process has one `msvcp140.dll` for every package in it. loom/__init__.py loads this one
+# only when the PC has none.
+if(MSVC)
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+    include(InstallRequiredSystemLibraries)
+    set(loom_msvcp ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS})
+    list(FILTER loom_msvcp INCLUDE REGEX "msvcp140\\.dll$")
+    if(loom_msvcp)
+        install(FILES ${loom_msvcp} DESTINATION loom/_msvc)
+    else()
+        message(WARNING "no msvcp140.dll in this Visual Studio's redistributables: the wheel will need the "
+                        "Visual C++ Redistributable installed")
+    endif()
+endif()
 
 # The same libraries into the source tree, so a development build (`cmake --build build`) leaves a
 # working `import loom` without an install step -- which is what the source tree's own `_loom.so`

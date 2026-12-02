@@ -51,22 +51,19 @@ pip install "loom-py-rt[hub]"          # + from_pretrained() from the Hugging Fa
 | `[vulkan]` · `[cuda]` · `[metal]` | a GPU backend, as a small add-on package |
 
 Wheels on PyPI cover Linux x86-64 and ARM64 (Raspberry Pi 3/4/5 on 64-bit Raspberry Pi OS, Jetson,
-Graviton), and macOS on Apple Silicon and Intel, for CPython 3.10 to 3.13. Two more are assets on the
-[release page](https://github.com/loom-ai-org/loom-py/releases/latest). The **Raspberry Pi Zero / Zero W /
-Pi 1** wheel is one, because PyPI does not accept ARMv6 wheels:
+Graviton), macOS on Apple Silicon and Intel, and Windows x64, for CPython 3.10 to 3.13. Windows is on PyPI
+from the release after 1.0.0; the 1.0.0 wheels (CPython 3.12 only) are on
+[its release page](https://github.com/loom-ai-org/loom-py/releases/tag/1.0.0).
+
+The **Raspberry Pi Zero / Zero W / Pi 1** wheel is an asset on the
+[release page](https://github.com/loom-ai-org/loom-py/releases/latest), because PyPI does not accept ARMv6
+wheels:
 
 <!-- The version in the wheel filename below is derived from the repo-root `VERSION` file by
      `python packaging/version.py --set <version>`; tests/ci/test_version_consistency.py fails
      if it drifts. `releases/latest/download/` is stable, the filename is not. -->
 ```sh
 pip install https://github.com/loom-ai-org/loom-py/releases/latest/download/loom_py_rt-1.0.0-cp311-cp311-linux_armv6l.whl
-```
-
-**Windows x64** is the other, for CPython 3.12, with a Vulkan backend wheel beside it:
-
-```sh
-pip install "loom-py-rt[hub] @ https://github.com/loom-ai-org/loom-py/releases/latest/download/loom_py_rt-1.0.0-cp312-cp312-win_amd64.whl"
-pip install https://github.com/loom-ai-org/loom-py/releases/latest/download/loom_py_rt_vulkan-1.0.0-py3-none-win_amd64.whl  # optional GPU
 ```
 
 Which CPU kernels a machine gets, and every platform detail, is in

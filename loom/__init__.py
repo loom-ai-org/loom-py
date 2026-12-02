@@ -31,6 +31,28 @@ from pathlib import Path, PurePosixPath
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
+
+def _load_msvcp140() -> None:
+    """Have `msvcp140.dll` in the process before anything that imports it, on Windows.
+
+    The C++ runtime of every DLL in this package and the backend packages. It comes with the Visual C++
+    Redistributable, not with Windows or Python, so the wheel carries a copy for a PC without one. The
+    PC's own comes first: a process has one `msvcp140.dll`, shared with every other package in it, and the
+    installed one is the one kept up to date. Once loaded, it is found by name, by a backend DLL too.
+    """
+    import ctypes
+
+    try:
+        ctypes.WinDLL("msvcp140.dll")
+    except OSError:
+        bundled = Path(__file__).resolve().parent / "_msvc" / "msvcp140.dll"
+        if bundled.is_file():  # absent from a source build; the import below then says what is missing
+            ctypes.WinDLL(str(bundled))
+
+
+if sys.platform == "win32":
+    _load_msvcp140()
+
 from . import _loom
 from . import phonemizers
 from . import _trust

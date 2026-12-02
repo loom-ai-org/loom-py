@@ -136,8 +136,8 @@ manylinux-aarch64-image = "manylinux_2_28"
 # (arm64) and a `macos-15-intel` (x86_64) row, and `ci.yml` builds and runs `pytest tests/ci` on
 # `macos-15` on every push -- which is where a macOS regression should be caught, rather than at a
 # release. The arm64 wheel has also been built, installed and run on a real M1 Pro, which is a
-# stronger statement than either. Windows x64 builds with MSVC (loom.cpp ADR-096) but has no row here
-# yet, so no Windows wheel is published.
+# stronger statement than either. Windows x64 is `wheels.yml`'s `build-windows` job
+# and a `windows-2022` row in `ci.yml`.
 
 # The `[test]` extra, rather than a second copy of its contents. This was `test-requires =
 # ["pytest>=7"]`, which was that copy -- and it drifted: `tests/ci/test_vocab_dispatch.py` writes a
@@ -153,6 +153,14 @@ test-extras = ["test"]
 # installed package" step guards against, just automatic here since cibuildwheel doesn't cwd into
 # {project} for the test step.
 test-command = "python -c \"import loom; print(loom.__version__)\" && pytest {project}/tests/ci -q"
+
+[tool.cibuildwheel.windows]
+# NO REPAIR STEP. cibuildwheel's default here is `delvewheel repair`, which copies the DLLs `_loom.pyd`
+# imports into `loom_py_rt.libs/` under new names. But ggml's backends are DLLs loaded at run time, which
+# import `ggml-base.dll` by its own name: renamed, every `ggml-cpu-*.dll` and the separate Vulkan wheel
+# would miss it, and ggml skips a backend that does not load without an error. The one thing delvewheel
+# would add, `msvcp140.dll`, CMakeLists.txt installs into `loom/_msvc`.
+repair-wheel-command = ""
 
 [tool.cibuildwheel.macos]
 # THE DEPLOYMENT FLOOR, DECLARED RATHER THAN INHERITED, and it has to be set HERE rather than only in
