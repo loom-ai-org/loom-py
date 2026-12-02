@@ -261,14 +261,20 @@ A model file carries code (its driver script), so the engine checks who publishe
 it. `model.gguf` is signed by `model.gguf.sig` beside it, and only files signed by a key you trust
 load. `from_pretrained` and voices fetched by name download the signature along with the file.
 
+To load one file you trust without a signature, your own export say, pass `verify=False`:
+
 ```python
-import os
-os.environ["LOOM_VERIFY"] = "warn"   # load your own unsigned exports, with a warning
+model = loom.Model.from_file("my-export.gguf", verify=False)   # no check, for this load only
 ```
 
-* `LOOM_VERIFY=require` (the default): only files signed by a trusted key load.
-* `LOOM_VERIFY=warn`: a file that does not match its signature is still refused; an unsigned one loads.
-* `LOOM_VERIFY=off`: no check.
+`verify` is also taken by `from_pretrained` and `contract_of`, and a model's voice files are checked
+the same way as the model. `None`, the default, leaves it to `LOOM_VERIFY`, which applies to every
+load in the process:
+
+* `LOOM_VERIFY=require` (the default), or `verify=True`: only files signed by a trusted key load.
+* `LOOM_VERIFY=warn`, or `verify="warn"`: a file that does not match its signature is still refused;
+  an unsigned one loads, with a warning.
+* `LOOM_VERIFY=off`, or `verify=False`: no check.
 
 The engine reads the variable at every load. Trusted keys are the ones built in, the files
 `LOOM_TRUSTED_KEYS` names, and `~/.config/loom/trusted_keys`. A machine hashes each file once and
