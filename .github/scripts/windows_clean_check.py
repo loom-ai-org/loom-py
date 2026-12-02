@@ -49,6 +49,7 @@ assert runtime.parent == pathlib.Path(loom.__file__).resolve().parent / "_msvc",
 # against the base wheel's ggml-base.dll and C++ runtime.
 import loom_rt_vulkan  # noqa: E402
 
-vulkan = pathlib.Path(loom_rt_vulkan.__file__).resolve().parent / "ggml-vulkan.dll"
+# `__path__`: a backend wheel holds the DLL alone, so this is a namespace package, with no `__file__`.
+vulkan = pathlib.Path(list(loom_rt_vulkan.__path__)[0]).resolve() / "ggml-vulkan.dll"
 ctypes.CDLL(str(vulkan), winmode=0)
 print(f"{vulkan.name} loads")
