@@ -15,7 +15,7 @@ CPython 3.10–3.13, on:
 | macOS on Apple Silicon, ≥ 14.0 | `macosx_14_0_arm64` | M1 through M4, verified on an M1 Pro |
 | macOS on Apple Intel, ≥ 14.0 | `macosx_14_0_x86_64` | built and imported in CI — see below |
 | Linux ARMv6, glibc ≥ 2.36 | `linux_armv6l` | **Raspberry Pi Zero / Zero W / Pi 1** — a release asset, not a PyPI install; see below |
-| Windows x64, CPython 3.12 only | `win_amd64` | x86-64 PCs, verified on a Celeron N4100 — a release asset, not a PyPI install; see below |
+| Windows x64 | `win_amd64` | x86-64 PCs, verified on a Celeron N4100; see below |
 
 There is no per-CPU choice to make. The wheel ships every `libggml-cpu-*.so` variant ggml builds for
 the architecture and picks one at import by scoring each against the CPU's own feature flags, so the
@@ -84,15 +84,19 @@ Nothing extra is installed on a Pi: the CPU is the backend. `[vulkan]` does reso
 Pi 5's V3D exposes Vulkan through Mesa, but no measurement here says that is worth doing — the CPU
 path is the supported one.
 
-**Windows x64 wheels are release assets, not on PyPI**, for CPython 3.12 only: a base wheel and a
-Vulkan backend wheel (`loom_py_rt_vulkan-…-py3-none-win_amd64.whl`), installed by URL as the
-[README](../README.md#install) shows. They are built on the N4100 below rather than in CI, which is why
-there is one Python version. Other versions build from a checkout with the Visual Studio 2022
-Build Tools ("Desktop development with C++") and Git on the PATH. `python -m build --wheel` works from a
-plain prompt (no developer prompt needed), and the wheel it writes installs with `pip`. The wheel ships
-`ggml-cpu-*.dll` for nine x86 variants and picks one at import, as on Linux. `packaging/rt-vulkan`
-builds the same way once the LunarG Vulkan SDK is installed. Verified on a Celeron N4100 under Windows
-10 22H2, where `tests/ci` passes
+**Windows x64** is a plain `pip install loom-py-rt`, and `loom-py-rt[vulkan]` adds the GPU; there is no CUDA
+wheel for Windows. Both are on PyPI from the release after 1.0.0. The 1.0.0 wheels, for CPython 3.12 only, are
+assets on [its release page](https://github.com/loom-ai-org/loom-py/releases/tag/1.0.0). The wheel ships
+`ggml-cpu-*.dll` for nine x86 variants and picks one at import, as on Linux.
+
+It also ships Microsoft's C++ runtime, `msvcp140.dll`, because Windows and Python don't. `import loom` uses the
+PC's own copy if there is one, and this one if not. Every release is checked in a Windows image without the
+Visual C++ Redistributable (`windows-clean-check` in `.github/workflows/wheels.yml`).
+
+To build from a checkout, install the Visual Studio 2022 Build Tools ("Desktop development with C++") and Git,
+and run `git config --global core.autocrlf false` before cloning, because the engine's ggml patches need LF line
+endings. `python -m build --wheel` then works from a plain prompt. `packaging/rt-vulkan` builds the same way once
+the LunarG Vulkan SDK is installed. Verified on a Celeron N4100 under Windows 10 22H2, where `tests/ci` passes
 ([ADR-096](https://github.com/loom-ai-org/loom.cpp/blob/main/docs/adrs/adr-096-windows-builds-with-msvc-and-luajit-is-built-by-cmake.md)).
 macOS builds from a checkout as well as from a wheel — see *Supported platforms* above.
 ([Epic-08](https://github.com/loom-ai-org/loom.cpp/blob/main/docs/epics/epic-08-packaging-and-release.md))

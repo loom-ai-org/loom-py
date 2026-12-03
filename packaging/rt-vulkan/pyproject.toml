@@ -74,6 +74,10 @@ archs = "x86_64 aarch64"
 # and at worst a loader that disagrees with the machine it lands on.
 repair-wheel-command = "auditwheel repair --exclude libvulkan.so.1 --exclude libggml-base.so -w {dest_dir} {wheel}"
 
+# On Windows there is nothing to repair: `ggml-base.dll` and the C++ runtime are the base wheel's, already
+# loaded by name when this DLL is, and `vulkan-1.dll` comes with the graphics driver.
+[tool.cibuildwheel.windows]
+repair-wheel-command = ""
 
 [project.urls]
 Homepage = "https://github.com/loom-ai-org/loom-py"

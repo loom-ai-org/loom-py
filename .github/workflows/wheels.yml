@@ -1,6 +1,6 @@
 name: Wheels
 
-# Builds manylinux_2_28 x86_64 wheels (+ sdist) via cibuildwheel -- see pyproject.toml's
+# Builds the Linux, macOS and Windows wheels (+ sdist) via cibuildwheel -- see pyproject.toml's
 # [tool.cibuildwheel] for the actual build matrix/image/test-command. Separate from ci.yml
 # deliberately: ci.yml's `pip install ".[test,hub]"` builds once, against whatever glibc the runner
 # has, to test fast on every push; this workflow's job is the artifact that gets uploaded to PyPI,
@@ -34,7 +34,7 @@ on:
         description: "Which artifacts to build (manual runs only; a release always builds all)"
         type: choice
         default: all
-        options: [all, base, backends, metal, sdist]
+        options: [all, base, backends, metal, windows, sdist]
 
 concurrency:
   group: wheels-${{ github.workflow }}-${{ github.ref }}
@@ -210,6 +210,102 @@ jobs:
         with:
           name: wheels-metal-arm64
           path: wheelhouse/*.whl
+
+  # WINDOWS x64: the base wheels (one per CPython) and the Vulkan backend wheel. A job of its own for the
+  # reason Metal has one: no container, a different SDK step, and `only: windows` builds just this.
+  #
+  # `windows-2022` AND NOT `windows-latest`: it carries Visual Studio 2022, the compiler the wheels were
+  # verified with on real hardware (loom.cpp ADR-096). `windows-latest` is already a later Visual Studio.
+  build-windows:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows' }}
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [base, vulkan]
+    steps:
+      # BEFORE THE CHECKOUT. Git for Windows converts text files to CRLF by default, which would reach the
+      # ggml patches, ggml's own sources when CMake clones them, and the test fixtures compared byte for
+      # byte. `--global` so that it covers CMake's clone as well.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # glslc, the headers and vulkan-1.lib. The version is the one the wheel was verified with, and
+      # satisfies the engine's cmake/VulkanToolchain.cmake, which otherwise builds shaderc from source.
+      - name: Install the Vulkan SDK
+        if: ${{ matrix.package == 'vulkan' }}
+        shell: pwsh
+        env:
+          SDK_VERSION: 1.4.321.1
+          SDK_SHA256: baaa4f7ca11ed3d82aa1c102b21208915485bbaa473068c763daa425cca468bd
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "$env:RUNNER_TEMP\vulkansdk.exe"
+          curl.exe -sSfL --retry 3 -o $exe "https://sdk.lunarg.com/sdk/download/$env:SDK_VERSION/windows/vulkansdk-windows-X64-$env:SDK_VERSION.exe"
+          if ($LASTEXITCODE -ne 0) { throw "download failed" }
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $env:SDK_SHA256) { throw "SHA-256 mismatch" }
+          $p = Start-Process $exe -Wait -PassThru -ArgumentList "--root","C:\VulkanSDK","--accept-licenses","--default-answer","--confirm-command","install"
+          if ($p.ExitCode -ne 0) { throw "installer exited with $($p.ExitCode)" }
+          if (-not (Test-Path C:\VulkanSDK\Bin\glslc.exe)) { throw "no glslc.exe in C:\VulkanSDK\Bin" }
+          "VULKAN_SDK=C:\VulkanSDK" >> $env:GITHUB_ENV
+
+      - name: Stage the package
+        if: ${{ matrix.package == 'vulkan' }}
+        run: python packaging/stage.py vulkan staged
+
+      - uses: pypa/cibuildwheel@v4.2.0
+        with:
+          package-dir: ${{ matrix.package == 'base' && '.' || 'staged' }}
+          output-dir: wheelhouse
+        env:
+          CIBW_ARCHS: AMD64
+
+      # `wheels-base-*` and `wheels-vulkan-*` are the patterns publish-pypi downloads.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.package }}-windows-amd64
+          path: wheelhouse/*.whl
+
+  # THE PC NO RUNNER IS: one without the Visual C++ Redistributable, where `import loom` fails unless the
+  # wheel brings `msvcp140.dll` (CMakeLists.txt, `loom/_msvc`). Server Core has no copy, and the script
+  # asserts that first. It also loads ggml-vulkan.dll against the base wheel, since ggml skips a backend
+  # that does not load without saying so. A release gate, like `raspberry-pi-check`.
+  windows-clean-check:
+    needs: build-windows
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "wheels-*-windows-amd64"
+          path: dist
+          merge-multiple: true
+
+      - name: Fetch the Vulkan loader
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          curl.exe -sSfL --retry 3 -o vkrt.zip "https://sdk.lunarg.com/sdk/download/1.4.321.0/windows/vulkan-runtime-components.zip"
+          if ($LASTEXITCODE -ne 0) { throw "download failed" }
+          if ((Get-FileHash vkrt.zip -Algorithm SHA256).Hash -ne "f8ba79303face4b72a2f302f1a46e8c918995b54fbf24c0c9fc6c3d3ef525dca") { throw "SHA-256 mismatch" }
+          Expand-Archive vkrt.zip vkrt
+          New-Item -ItemType Directory loader | Out-Null
+          Copy-Item (Get-ChildItem vkrt -Recurse -Filter vulkan-1.dll | Where-Object { $_.Directory.Name -eq "x64" }).FullName loader
+
+      - name: Install and run without the C++ runtime
+        shell: pwsh
+        run: |
+          docker run --rm -v "${PWD}:C:\w" python:3.12-windowsservercore-ltsc2022 cmd /S /C "python -m pip install --quiet --no-index --find-links C:\w\dist loom-py-rt loom-py-rt-vulkan && python C:\w\.github\scripts\windows_clean_check.py C:\w\loader"
+          if ($LASTEXITCODE -ne 0) { throw "the check failed" }
 
   # THE RUNG NO RUNNER OCCUPIES. The aarch64 wheel ships eight `libggml-cpu-armv*.so` and ggml picks
   # between them at run time by scoring each against `getauxval(AT_HWCAP)` -- so which one a machine
@@ -509,7 +605,7 @@ jobs:
         run: python packaging/version.py --check --expect-tag "${{ github.event.release.tag_name }}"
 
   publish-pypi:
-    needs: [build-wheels, build-backends, build-metal, build-sdist, raspberry-pi-check, version-guard]
+    needs: [build-wheels, build-backends, build-metal, build-windows, build-sdist, raspberry-pi-check, windows-clean-check, version-guard]
     # `inputs.only == 'all'` as well as `inputs.publish`: a narrowed dispatch has skipped jobs, and
     # `needs` would skip this one anyway -- but silently. Saying it here means a run that asked to
     # publish a partial set is refused for a reason somebody can read, rather than just not happening.

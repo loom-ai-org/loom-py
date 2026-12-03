@@ -58,7 +58,7 @@ Copy `rt-vulkan/`, change four things, and build it next to the base wheel:
 3. `loom_rt_<backend>/__init__.py` — the docstring; there is no code in it.
 4. `pyproject.toml` in the repo root — a `<backend> = ["loom-py-rt-<backend> == <version>"]` extra.
 5. `packaging/version.py` — two `Site` rows for the new file (its `version` and its pin) and one
-   for the extra, so the version keeps being one number rather than thirteen. The test in
+   for the extra, so the version keeps being one number rather than eleven. The test in
    `tests/ci/test_version_consistency.py` needs no change; it is driven by that table.
 
 **A version bump is ONE file: `VERSION` at the repo root.**
@@ -71,14 +71,14 @@ python packaging/version.py                    # the check: is every copy in ste
 The reason it needs a tool at all is that this is a **circular exact-pin set**. The base package and
 the three backends pin each other by exact version, in two spellings — `version = "1.0.0-rc11"` and
 the normalised `== 1.0.0rc11` — so bumping any subset publishes a package that resolves against a
-version nobody released. That is **thirteen copies of one number across five files**:
+version nobody released. That is **eleven copies of one number across five files**:
 
 ```
 pyproject.toml                     version, + the vulkan/cuda/metal extras' pins (4)
 packaging/rt-cuda/pyproject.toml   version, + its loom-py-rt pin                 (2)
 packaging/rt-vulkan/pyproject.toml version, + its loom-py-rt pin                 (2)
 packaging/rt-metal/pyproject.toml  version, + its loom-py-rt pin                 (2)
-README.md                          the ARMv6 and the two Windows wheel URLs      (3)
+README.md                          the ARMv6 wheel URL                           (1)
 ```
 
 They stay literal text on purpose. scikit-build-core can read a version out of a file at build time,
@@ -107,7 +107,7 @@ the cross product — roughly nine wheels, not backends times platforms:
 
 | backend | architectures |
 |---|---|
-| Vulkan | x86-64, aarch64 — the broadest |
+| Vulkan | x86-64 (Linux and Windows), aarch64 — the broadest |
 | CUDA | x86-64, aarch64 (Jetson/Grace) |
 | Metal | arm64 macOS only — **shipped**, `rt-metal/` |
 | Hexagon / QNN, RKNPU2 | aarch64 |

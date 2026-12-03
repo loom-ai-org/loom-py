@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   build-and-test:
-    # BOTH PLATFORMS ON EVERY PUSH, and the macOS row earns its minutes rather than decorating the
+    # EVERY PLATFORM ON EVERY PUSH, and the macOS row earns its minutes rather than decorating the
     # matrix. P4.10 fixed three things that are invisible on Linux for structural reasons -- a
     # sub-make inheriting a jobserver, exception typeinfo not coalescing under Mach-O's two-level
     # namespace, and `/tmp` being a symlink -- and every one of them would otherwise have come back
@@ -23,12 +23,23 @@ jobs:
     # Apple Silicon only: `macos-15-intel` is built by the release workflow, and Apple Intel is a
     # deliberately CI-only, best-effort row -- doubling this job for it would double the cost of
     # every push to cover the platform that is ending.
+    #
+    # `windows-2022` for the reason wheels.yml gives: it is the Visual Studio the wheels are built with.
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, macos-15]
+        runner: [ubuntu-latest, macos-15, windows-2022]
+    defaults:
+      run:
+        shell: bash   # Git Bash on Windows, so the steps below are one script on every platform
     steps:
+      # Before the checkout, and `--global` so that it covers CMake's clone of ggml too: with Git for
+      # Windows' default CRLF conversion, neither the ggml patches nor the byte-exact fixtures survive.
+      - name: Keep LF line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
       # `submodules: recursive` is load-bearing: the engine IS a submodule, and without it the build
       # fails at `add_subdirectory(vendor/loom.cpp)` with a directory that exists and is empty.
       - uses: actions/checkout@v4

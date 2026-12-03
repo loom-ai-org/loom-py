@@ -103,6 +103,11 @@ function(loom_rt_backend_package)
         include(${LOOM_ENGINE_CMAKE_DIR}/VulkanToolchain.cmake)
         loom_setup_vulkan_toolchain()
     endif()
+    # As in the root CMakeLists.txt, which says why: this DLL runs against whichever msvcp140.dll the base
+    # package found.
+    if(MSVC)
+        add_compile_definitions(_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
+    endif()
     add_subdirectory(${ggml_SOURCE_DIR} ${ggml_BINARY_DIR} EXCLUDE_FROM_ALL)
 
     set(backend_target ggml-${ARG_NAME})
