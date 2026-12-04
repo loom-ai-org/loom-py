@@ -183,6 +183,62 @@ class AudioClasses:
 
 
 @dataclass(frozen=True)
+class MaskFill:
+    """The candidates for one [MASK]: `(piece, probability, token id)` each, best first.
+
+    A candidate's `piece` is its text as it stands in a sentence, so a word usually carries its leading
+    space. The probabilities are a softmax over the whole vocabulary, so a short list sums to less than 1.
+    """
+    position: int     # the mask's index in the token ids
+    candidates: list  # [(piece, probability, token)], best first
+
+    @property
+    def best(self) -> str:
+        """The likeliest candidate, without its surrounding space."""
+        return self.candidates[0][0].strip()
+
+
+@dataclass(frozen=True)
+class MaskFills:
+    """What `Text2Class.infer` returns for a masked language model: one `MaskFill` per [MASK], in order.
+
+    Each mask is filled on its own. With two masks, the candidates of the second do not depend on what the
+    first one's best is, so the best of each can disagree.
+    """
+    fills: list
+    text: str  # the sentence with every mask's likeliest candidate in its place
+
+    def __len__(self) -> int:
+        return len(self.fills)
+
+    def __iter__(self):
+        return iter(self.fills)
+
+    def __getitem__(self, index):
+        return self.fills[index]
+
+
+@dataclass(frozen=True)
+class TokenEmbeddings:
+    """What `Text2Embeddings.infer` returns: the encoder's last hidden state, one vector per token.
+
+    The framing tokens the encode added ([CLS] first, [SEP] last for Ettin) have rows too, as they do in
+    transformers. The values are the model's own, unnormalised. `mean()` is the plain average over every
+    row, which is what transformers' mean pooling of one unpadded sentence gives.
+    """
+    rows: list    # one list of `dim` floats per token
+    tokens: list  # the ids the rows belong to
+    dim: int
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def mean(self) -> list:
+        """One vector for the whole text: the average over every token's row."""
+        return [sum(column) / len(self.rows) for column in zip(*self.rows)]
+
+
+@dataclass(frozen=True)
 class FrameEmbeddings:
     """What `Speech2Embeddings.infer` returns for a frame-level embedder: one vector per encoder frame.
 
@@ -503,8 +559,10 @@ class Interface:
 
     @property
     def supported(self) -> bool:
-        """Whether this model's declared contract names this interface."""
-        return self._model.contract.get("interface") == self.name
+        """Whether this model's declared contract names this interface: as its modality pair, or as the
+        second one its driver has an entry point for (a masked language model's embeddings)."""
+        contract = self._model.contract
+        return self.name in (contract.get("interfaces") or (contract.get("interface"),))
 
     def infer(self, *args, **kwargs):
         """Run this model end to end. Raises `UnsupportedTask` when this is not that model's door."""
@@ -1161,11 +1219,17 @@ class Text2Speech(Interface):
 
 class Text2Class(Interface):
     name = "text2class"
-    summary = "text in, one declared class per token out"
+    summary = "text in, a class per token out, or the likeliest words per [MASK]"
 
     def _infer(self, text: str | None = None, *, tokens: Sequence[int] | None = None,
-               strip_special: bool = True, **driver_inputs) -> Classification:
-        """Label a sentence, one class per token.
+               strip_special: bool = True, top_k: int | None = None,
+               **driver_inputs) -> "Classification | MaskFills":
+        """Label a sentence, one class per token; or fill its [MASK]s, for a masked language model.
+
+        Which one is the file's own `output_granularity`. A masked language model chooses between the
+        classes of its own vocabulary, once per [MASK] in the text, and answers with the `top_k` (default
+        5) likeliest for each, as a `MaskFills`. Write the mask the way the tokenizer does: `[MASK]` for
+        Ettin. A text without one raises.
 
         Two ways in, the same ladder every other door offers: `text` is encoded through the model's own
         vocabulary, `tokens` are ids a caller already holds. There is no third rung here because there
@@ -1190,7 +1254,29 @@ class Text2Class(Interface):
             ids = self._model.tokenize(text)
         else:
             ids = [int(t) for t in tokens]
+        if self._model.contract.get("output_granularity") == "mask":
+            if driver_inputs:
+                raise TypeError(f"a masked language model takes no {sorted(driver_inputs)}")
+            return self._model.fill_mask(ids, top_k=5 if top_k is None else top_k)
+        if top_k is not None:
+            raise TypeError("top_k is for a masked language model; this one labels every token")
         return self._model.classify(ids, strip_special=strip_special, **driver_inputs)
+
+
+class Text2Embeddings(Interface):
+    name = "text2embeddings"
+    summary = "text in, one vector per token out"
+
+    def _infer(self, text: str | None = None, *, tokens: Sequence[int] | None = None) -> TokenEmbeddings:
+        """The encoder's last hidden state for a text, one vector per token. `.mean()` pools it."""
+        if (text is None) == (tokens is None):
+            raise TypeError("give exactly one of text= or tokens=")
+        if text is not None:
+            if self._model.tokenizer is None:
+                raise UnsupportedTask("this model embeds no vocabulary, so it cannot encode text. Pass "
+                                      "tokens=[ids] from your own tokenizer.")
+            tokens = self._model.tokenize(text)
+        return self._model.embed_text(tokens)
 
 
 class Text2Codes(Interface):
@@ -1478,7 +1564,6 @@ Image2Text = _planned("image2text", "captioning, OCR, VLM prompting")
 Speech2Image = _planned("speech2image", "speech-conditioned image synthesis")
 Image2Speech = _planned("image2speech", "image-conditioned speech")
 Image2Class = _planned("image2class", "image classification")
-Text2Embeddings = _planned("text2embeddings", "text embedding")
 Image2Embeddings = _planned("image2embeddings", "image embedding")
 Image2Boundingbox = _planned("image2boundingbox", "object detection")
 Image2Segmentationmask = _planned("image2segmentationmask", "segmentation")
@@ -1488,9 +1573,9 @@ Image2Segmentationmask = _planned("image2segmentationmask", "segmentation")
 #: implemented ones first, because that is the order a reader cares about.
 ALL_INTERFACES = (
     Text2Text, Speech2Text, Text2Speech, Text2Class, Text2Codes, Codes2Speech,
-    Speech2Class, Speech2Embeddings,
+    Speech2Class, Speech2Embeddings, Text2Embeddings,
     Speech2Speech, Text2Image, Image2Text, Speech2Image, Image2Speech,
     Image2Class,
-    Text2Embeddings, Image2Embeddings,
+    Image2Embeddings,
     Image2Boundingbox, Image2Segmentationmask,
 )

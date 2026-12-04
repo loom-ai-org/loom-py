@@ -60,15 +60,15 @@ from ._hub import _require_hub, download, list_files, resolve_filename
 from ._trust import trust_key, trusted_keys, untrust_key
 from ._interfaces import (ALL_INTERFACES, Audio, AudioClasses, Classification, Codes2Speech,
                           CodecStream, CodesStream, FrameEmbeddings, FrameStream, Interface,
-                          SpeechStream,
+                          MaskFill, MaskFills, SpeechStream,
                           Speech2Class, Speech2Embeddings,
-                          Speech2Text, Text2Class, Text2Codes, Text2Speech, Text2Text, TokenClass,
-                          UnsupportedTask)
+                          Speech2Text, Text2Class, Text2Codes, Text2Embeddings, Text2Speech, Text2Text,
+                          TokenClass, TokenEmbeddings, UnsupportedTask)
 
 __all__ = ["Model", "Voice", "Tokenizer", "Transcription", "TextStream", "SpeechStream", "CodesStream", "CodecStream", "FrameStream", "TranscriptStream", "TranscriptUpdate", "LineStream", "Line", "Segment", "Audio", "Classification", "TokenClass",
-           "AudioClasses", "FrameEmbeddings",
+           "AudioClasses", "FrameEmbeddings", "MaskFill", "MaskFills", "TokenEmbeddings",
            "Interface", "UnsupportedTask", "Text2Text", "Speech2Text", "Text2Speech", "Text2Class",
-           "Text2Codes", "Codes2Speech", "Speech2Class", "Speech2Embeddings",
+           "Text2Codes", "Codes2Speech", "Speech2Class", "Speech2Embeddings", "Text2Embeddings",
            "phonemizers", "LoomError", "devices", "contract_of", "download", "__version__",
            "trust_key", "trusted_keys", "untrust_key"]
 
@@ -937,6 +937,39 @@ class Model:
                     for entry in raw],
             labels=list(self._contract.get("labels") or []),
         )
+
+    def fill_mask(self, tokens: Sequence[int], *, top_k: int = 5) -> "MaskFills":
+        """The `top_k` likeliest tokens for each mask in already-encoded `tokens`, for a masked language
+        model. `model.text2class.infer("... [MASK] ...")` encodes for you and lands here.
+
+        Which ids are masks, and the cut of the answer into candidates, are the engine's
+        (`loom::text::fill_mask`).
+        """
+        ids = [int(t) for t in tokens]
+        if isinstance(top_k, bool) or int(top_k) != top_k or top_k < 1:
+            raise ValueError(f"top_k is a count of candidates per mask, got {top_k!r}")
+        fills, filled = [], list(ids)
+        for position, candidates in self._handle.fill_mask(ids, int(top_k)):
+            fills.append(MaskFill(position=int(position), candidates=[
+                (self.detokenize([token]), float(p), int(token)) for token, p in candidates]))
+            filled[position] = int(candidates[0][0])
+        # The framing the encode added is not part of the caller's sentence.
+        bos = self._handle.kv_i32("tokenizer.ggml.bos_token_id", -1)
+        sep = self._handle.kv_i32("tokenizer.ggml.seperator_token_id", -1)
+        if filled and filled[0] == bos:
+            filled = filled[1:]
+        if filled and filled[-1] == sep:
+            filled = filled[:-1]
+        return MaskFills(fills=fills, text=self.detokenize(filled))
+
+    def embed_text(self, tokens: Sequence[int]) -> "TokenEmbeddings":
+        """The encoder's rows for already-encoded `tokens`, one vector each --
+        `model.text2embeddings.infer("...")` encodes for you and lands here."""
+        ids = [int(t) for t in tokens]
+        raw = self._handle.embed_text(ids)
+        dim, flat = int(raw["dim"]), raw["values"]
+        return TokenEmbeddings(rows=[list(flat[r * dim:(r + 1) * dim]) for r in range(raw["n_rows"])],
+                               tokens=ids, dim=dim)
 
     def classify_audio(self, waveform: Sequence[float]) -> "AudioClasses":
         """Run an audio classifier over one clip and shape its answer by the file's contract.
