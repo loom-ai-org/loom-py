@@ -49,6 +49,10 @@ class TestPackage:
             "TokenClass",
             "AudioClasses",
             "FrameEmbeddings",
+            # A masked language model's answers (loom.cpp ADR-151).
+            "MaskFill",
+            "MaskFills",
+            "TokenEmbeddings",
             "Interface",
             "UnsupportedTask",
             "Text2Text",
@@ -59,6 +63,7 @@ class TestPackage:
             "Codes2Speech",
             "Speech2Class",
             "Speech2Embeddings",
+            "Text2Embeddings",
             # The G2P frontend: a module rather than a class, because a caller registers into it.
             "phonemizers",
             "LoomError",
@@ -411,6 +416,18 @@ class _FakeHandle:
                                     "extra_inputs": dict(extra_inputs)})
         return [{"token": int(t), "label_id": i % 2, "label": ["O", "B-PER"][i % 2]}
                 for i, t in enumerate(tokens)]
+
+    # A masked language model's doors (loom/core/text_fill_mask.h). The engine finds the masks and cuts the
+    # answer; the double answers for its declared mask id, 11, with ids counting up from 20.
+    def fill_mask(self, tokens, top_k):
+        self.fill_calls = getattr(self, "fill_calls", []) + [(list(tokens), top_k)]
+        return [(i, [(20 + c, 0.5 / (c + 1)) for c in range(top_k)])
+                for i, t in enumerate(tokens) if t == 11]
+
+    def embed_text(self, tokens):
+        self.embed_calls = getattr(self, "embed_calls", []) + [list(tokens)]
+        return {"n_rows": len(tokens), "dim": 2,
+                "values": [x for t in tokens for x in (float(t), -float(t))]}
 
     # Family 13's doors (loom/core/audio_classify.h). The engine cuts the flat answer into rows; the
     # double hands back what that cut produces -- two frame rows of two labels -- and records the audio.
@@ -1013,6 +1030,9 @@ _TTS_TEXT_CONTRACT = dict(_TTS_PHONEME_CONTRACT, input_kind="text", text_fronten
 _TOKEN_CLASS_CONTRACT = dict(_ASR_CONTRACT, task="token-classification", input_kind="text",
                              output_kind="class", interface="text2class", sample_rate=0,
                              clip_samples=0, labels=["O", "B-PER"])
+_MASKED_LM_CONTRACT = dict(_TOKEN_CLASS_CONTRACT, task="fill-mask", labels=[], output_granularity="mask",
+                           embedding_dim=2, entry_points=["infer", "embed"],
+                           interfaces=["text2class", "text2embeddings"])
 _CODEC_CONTRACT = dict(_ASR_CONTRACT, task="audio-codec", input_kind="audio_codes",
                        output_kind="audio", interface="codes2speech", sample_rate=44100,
                        clip_samples=0, text_frontend="")
@@ -1114,6 +1134,60 @@ class TestInterfacesAreTheModalityPair:
         handle = _FakeHandle([], vocab=None, contract=_TOKEN_CLASS_CONTRACT)
         with pytest.raises(loom.UnsupportedTask, match="embeds no vocabulary"):
             _model(handle).text2class.infer("hello")
+
+    def test_a_masked_lm_answers_two_interfaces(self):
+        """One file, two doors (loom.cpp ADR-151): the pair it declares and its `embed` entry point."""
+        model = _model(_FakeHandle([], contract=_MASKED_LM_CONTRACT))
+        assert model.capabilities == ("text2class", "text2embeddings")
+        # A file from before the key has the one its pair names, and no other.
+        assert _model(_FakeHandle([], contract=_TOKEN_CLASS_CONTRACT)).capabilities == ("text2class",)
+        with pytest.raises(loom.UnsupportedTask):
+            _model(_FakeHandle([], contract=_TOKEN_CLASS_CONTRACT)).text2embeddings.infer("hello")
+
+    def test_a_masked_lm_fills_each_mask(self):
+        handle = _FakeHandle([], contract=_MASKED_LM_CONTRACT)
+        result = _model(handle).text2class.infer("hello there", top_k=2)
+        assert handle.encode_calls == ["hello there"]
+        assert handle.fill_calls == [([10, 11, 12], 2)]
+        assert handle.classify_calls == [], "a masked LM is not a token classifier"
+        assert isinstance(result, loom.MaskFills) and len(result) == 1
+        assert result[0].position == 1
+        assert result[0].candidates == [("20", 0.5, 20), ("21", 0.25, 21)]
+        assert result[0].best == "20"
+
+    def test_a_filled_sentence_has_its_masks_replaced_and_no_framing(self):
+        # The double answers every `kv_i32` with its eos, so 2 frames both ends here as [CLS]/[SEP] do.
+        handle = _FakeHandle([], eos=2, contract=_MASKED_LM_CONTRACT)
+        model = _model(handle)
+        seen = []
+        model.detokenize = lambda ids: seen.append(list(ids)) or "x"
+        model.text2class.infer(tokens=[2, 10, 11, 2, 11, 2], top_k=1)
+        # The candidates' pieces, then the sentence: the framing 2s are gone from the ends only.
+        assert seen[-1] == [10, 20, 2, 20]
+
+    def test_top_k_belongs_to_a_masked_lm_and_is_a_count(self):
+        masked = _model(_FakeHandle([], contract=_MASKED_LM_CONTRACT))
+        for bad in (0, -1, 1.5, True):
+            with pytest.raises(ValueError):
+                masked.text2class.infer("hello", top_k=bad)
+        masked.text2class.infer("hello")
+        assert masked._handle.fill_calls[-1][1] == 5
+        with pytest.raises(TypeError, match="labels every token"):
+            _model(_FakeHandle([], contract=_TOKEN_CLASS_CONTRACT)).text2class.infer("hello", top_k=3)
+
+    def test_text_embeddings_are_one_row_per_token_and_pool_to_their_mean(self):
+        handle = _FakeHandle([], contract=_MASKED_LM_CONTRACT)
+        model = _model(handle)
+        result = model.text2embeddings.infer("hello there")
+        assert handle.embed_calls == [[10, 11, 12]]
+        assert isinstance(result, loom.TokenEmbeddings)
+        assert result.rows == [[10.0, -10.0], [11.0, -11.0], [12.0, -12.0]]
+        assert (len(result), result.dim, result.tokens) == (3, 2, [10, 11, 12])
+        assert result.mean() == [11.0, -11.0]
+        model.text2embeddings.infer(tokens=[4])
+        assert handle.embed_calls[-1] == [4]
+        with pytest.raises(TypeError):
+            model.text2embeddings.infer("hello", tokens=[1])
 
     def test_a_frame_classifier_answers_speech2class_with_rows_and_times(self):
         """Family 13 (ADR-062): the answer is the model's distribution per frame, with the time each

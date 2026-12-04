@@ -104,6 +104,11 @@ CLASSIFY_ENTITIES = {("wolfgang", "PER"), ("berlin", "LOC")}
 # to. Reconstructing words here would be re-implementing the loop the card publishes.
 CLASSIFY_MARKS = {("berlin", "."), ("it", "?")}
 
+# What a masked language model's card asks: "The capital of France is [MASK]." Among its five likeliest
+# words there has to be this one. Not the first: ettin-encoder-17m puts it there, and a 17M model is not
+# owed that. An encoder that lost its local attention band or its framing tokens still answers with words.
+FILL_MASK_WORD = "paris"
+
 # Family 13's expectations, against the same recording every ASR row uses (ADR-062). jfk.wav is 11 s of
 # one man speaking English with pauses, so each of the three classifier kinds has an answer that is a
 # CONSTANT rather than a second model's opinion: the language is English, most frames hold speech, and
@@ -764,8 +769,9 @@ def test_token_classification_finds_the_entities(name, jfk, tmp_path, monkeypatc
     """
     _cards_dir()
     gguf, readme = _entry(name)
-    if loom.contract_of(gguf).get("interface") != "text2class":
-        pytest.skip(f"{name} is not text2class")
+    contract = loom.contract_of(gguf)
+    if contract.get("interface") != "text2class" or contract.get("output_granularity") == "mask":
+        pytest.skip(f"{name} does not label tokens")
 
     ns, unmet = run_card(name, gguf, readme, jfk, tmp_path, monkeypatch)
     result = produced(ns, "tokens", "labels")
@@ -801,6 +807,31 @@ def test_token_classification_finds_the_entities(name, jfk, tmp_path, monkeypatc
             f"  marked:            {sorted(marked)}\n"
             f"  labelling:         {[(t.piece, t.label) for t in result]}"
         )
+
+
+@pytest.mark.gate
+@pytest.mark.parametrize("name", NAMES)
+def test_a_masked_lm_fills_its_card_and_embeds_it(name, jfk, tmp_path, monkeypatch):
+    """Both interfaces of one file (loom.cpp ADR-151), graded on the card's own results."""
+    _cards_dir()
+    gguf, readme = _entry(name)
+    if loom.contract_of(gguf).get("output_granularity") != "mask":
+        pytest.skip(f"{name} is not a masked language model")
+
+    ns, unmet = run_card(name, gguf, readme, jfk, tmp_path, monkeypatch)
+    assert unmet is None, unmet
+    fills, embeddings = produced(ns, "fills", "text"), produced(ns, "rows", "dim", "mean")
+    assert fills is not None and embeddings is not None, f"{name}'s card shows only one of its interfaces"
+
+    words = [piece.strip().lower() for piece, _, _ in fills[0].candidates]
+    assert FILL_MASK_WORD in words, f"{name} filled its card's mask with {fills[0].candidates}"
+    assert "[MASK]" not in fills.text and "[CLS]" not in fills.text, fills.text
+
+    # One row per token, and rows that differ: a constant output is the classic broken embedder.
+    assert len(embeddings) == len(embeddings.tokens) > 2
+    assert all(len(row) == embeddings.dim for row in embeddings.rows)
+    closest = max(_cosine(embeddings.rows[0], row) for row in embeddings.rows[1:])
+    assert closest < 0.999, f"{name}'s first row and another are the same vector (cosine {closest:.5f})"
 
 
 def _cosine(a, b):

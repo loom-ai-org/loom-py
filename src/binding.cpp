@@ -613,6 +613,8 @@ public:
         out["input_kind"] = c.input_kind;
         out["output_kind"] = c.output_kind;
         out["interface"] = c.interface_name();
+        // Every interface the file answers: the pair above, then a second entry point's (ADR-151).
+        out["interfaces"] = c.interfaces();
         out["sample_rate"] = c.sample_rate;
         out["channels"] = c.channels;
         out["clip_samples"] = c.clip_samples;
@@ -819,6 +821,28 @@ public:
             d["label"] = entry.label;
             out.append(d);
         }
+        return out;
+    }
+
+    // A masked language model's two doors, the engine's `loom::text::fill_mask`/`embed` (ADR-151).
+    py::object fill_mask(const std::vector<int32_t>& tokens, uint32_t top_k) {
+        py::list out;
+        for (const loom::text::MaskFill& fill : loom::text::fill_mask(*bridge_, *model_, tokens, top_k)) {
+            py::list candidates;
+            for (const loom::text::MaskCandidate& c : fill.candidates) {
+                candidates.append(py::make_tuple(c.token, c.probability));
+            }
+            out.append(py::make_tuple(fill.position, candidates));
+        }
+        return out;
+    }
+
+    py::object embed_text(const std::vector<int32_t>& tokens) {
+        const loom::text::TokenEmbeddings r = loom::text::embed(*bridge_, *model_, tokens);
+        py::dict out;
+        out["n_rows"] = r.n_rows;
+        out["dim"] = r.dim;
+        out["values"] = r.values;
         return out;
     }
 
@@ -1238,6 +1262,8 @@ PYBIND11_MODULE(_loom, m) {
         .def("compute_buffer_bytes", &Model::compute_buffer_bytes)
         .def("classify", &Model::classify, py::arg("tokens"), py::arg("strip_special"),
              py::arg("extra_inputs"))
+        .def("fill_mask", &Model::fill_mask, py::arg("tokens"), py::arg("top_k"))
+        .def("embed_text", &Model::embed_text, py::arg("tokens"))
         .def("classify_audio", &Model::classify_audio, py::arg("waveform"))
         .def("embed", &Model::embed, py::arg("waveform"))
         .def("contract", &Model::contract)

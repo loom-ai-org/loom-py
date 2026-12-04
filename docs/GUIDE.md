@@ -14,6 +14,8 @@ model.text2text.chat("Who discovered Brazil?")           # -> str, asked inside 
 model.speech2text.infer(waveform, language="en")         # -> Transcription
 model.text2speech.infer("hello world")                   # -> Audio
 model.text2class.infer("Wolfgang lives in Berlin")       # -> Classification, a label per token
+model.text2class.infer("The capital of France is [MASK].")   # -> MaskFills, the likeliest words per [MASK]
+model.text2embeddings.infer("Hello world")               # -> TokenEmbeddings, one vector per token
 model.text2codes.infer("[S1] Hello world.")              # -> codec tokens, frame-major
 model.codes2speech.infer(codes)                          # -> Audio, the other half of that pair
 model.speech2class.infer(waveform)                       # -> AudioClasses, per clip or per frame
@@ -63,6 +65,29 @@ r.labels                      # ['O', 'B-MISC', 'I-MISC', 'B-PER', ...] — ever
 
 The framing tokens the encode added ([CLS]/[SEP]) are dropped for you, on the ids the file declares
 rather than on their spelling; `strip_special=False` keeps them if you want the raw alignment.
+
+A **masked language model** answers through the same interface, once per `[MASK]` in the text instead of
+once per token. Its classes are its own vocabulary, so each mask comes back with the `top_k` (default 5)
+likeliest candidates:
+
+```python
+r = model.text2class.infer("The capital of France is [MASK].", top_k=3)
+r[0].candidates               # [(' Paris', 0.44, 7785), (' France', 0.31, 6181), (' French', 0.09, 5112)]
+r.text                        # 'The capital of France is Paris.'
+```
+
+Each mask is filled on its own: with two masks, the second's candidates do not take the first's best into
+account. The same file also answers `text2embeddings` with the encoder's last hidden state, one vector per
+token (`[CLS]` and `[SEP]` included). `mean()` averages them into one:
+
+```python
+e = model.text2embeddings.infer("Hello world")
+len(e), e.dim                 # (4, 256)
+vector = e.mean()
+```
+
+These are the base encoder's features, for a classifier or another head of your own. A base model is not
+trained to put similar sentences close together, so do not expect search quality from `mean()` alone.
 
 `speech2class` returns the model's own distribution, not a decision — a VAD is thresholded and
 smoothed differently by every consumer, and a language id is read top-k — with the time each frame
